@@ -18,6 +18,9 @@ enum class AnneModeKind {
     AnneDirectorSpawn // AnneCoop / AnneRealism / AnneMutation4
 };
 
+// What the server's own wave HUD (source 7) says, when it is being sent to this client. Debug log only.
+enum class ServerWaveText { None = 0, Idle, Kill, Countdown, Hold };
+
 struct ParsedHudInfo {
     bool isAnne = false;
     bool usesDirectorSpawn = false;
@@ -35,6 +38,9 @@ struct ParsedHudInfo {
     int maxFlowPct = -1;
 
     bool serverSentWaveHud = false; // True if any HUD slot already carries source 7 ("下一波 " / "Next SI " etc.)
+    ServerWaveText serverWave = ServerWaveText::None;
+    float serverRemaining = -1.0f;
+    int serverAlive = -1;
     bool killFeedActive = false;    // True if slots 8..14 contain server CS killfeed lines
 };
 
@@ -221,6 +227,30 @@ inline bool LooksLikeWaveHudSlot(const char* text) {
         || std::strstr(text, u8"Đợt sau ") != nullptr;
 }
 
+// "下一波 12.3s" / "下一波 击杀阶段" / "下一波 Anti-Bait ..." / "下一波 --", then "场上 3/10".
+inline void ParseServerWaveText(const char* text, ParsedHudInfo& out) {
+    const char* p = std::strstr(text, u8"下一波 ");
+    if (!p) return;
+    p += std::strlen(u8"下一波 ");
+    SkipSpaces(p);
+    if (std::isdigit(static_cast<unsigned char>(*p))) {
+        out.serverWave = ServerWaveText::Countdown;
+        out.serverRemaining = static_cast<float>(std::atof(p));
+    } else if (StartsWith(p, "--")) {
+        out.serverWave = ServerWaveText::Idle;
+    } else if (StartsWith(p, "Anti")) {
+        out.serverWave = ServerWaveText::Hold;
+    } else if (StartsWith(p, u8"击杀")) {
+        out.serverWave = ServerWaveText::Kill;
+    } else {
+        return;
+    }
+    if (const char* n = std::strstr(p, u8"场上 ")) {
+        int alive = 0;
+        if (ParseUint(n + std::strlen(u8"场上 "), nullptr, alive)) out.serverAlive = alive;
+    }
+}
+
 inline bool HasNonSpaceText(const char* text) {
     if (!text) return false;
     for (const char* p = text; *p; ++p) {
@@ -258,6 +288,7 @@ inline void ParseHudSlotText(const char* text, int slotIndex, ParsedHudInfo& out
 
     if (detail::LooksLikeWaveHudSlot(text)) {
         out.serverSentWaveHud = true;
+        detail::ParseServerWaveText(text, out);
     }
 
     // Slots 8..14 are shared with personal CS kill feed (HUD_FAR_RIGHT .. HUD_SCORE_4).

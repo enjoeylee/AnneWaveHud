@@ -619,7 +619,7 @@ private:
     bool RegisterEvents() {
         static const char* const kEvents[] = {
             "round_start", "round_end", "mission_lost", "finale_win", "map_transition",
-            "player_left_start_area",
+            "player_left_start_area", "player_left_safe_area",
             "player_spawn", "player_death", "tank_spawn",
             "player_now_it", "player_no_longer_it",
             "create_panic_event", "panic_event_finished", "triggered_car_alarm",
@@ -666,6 +666,9 @@ private:
         } else if (std::strcmp(name, "player_left_start_area") == 0) {
             machine_.OnLeftSafeArea(now);
             DebugLog("EVENT player_left_start_area t=%.2f", now);
+        } else if (std::strcmp(name, "player_left_safe_area") == 0) {
+            machine_.OnLeftSafeAreaHint(now);
+            DebugLog("EVENT player_left_safe_area t=%.2f", now);
         } else if (std::strcmp(name, "create_panic_event") == 0) {
             machine_.OnPanicEventStart(now);
             DebugLog("EVENT create_panic_event t=%.2f", now);
@@ -1044,6 +1047,7 @@ private:
                         obs[i].knownAlive = true;
                         obs[i].alive = eAlive;
                         obs[i].entityConfirmedDead = !eAlive;
+                        obs[i].entityConfirmedAlive = eAlive;
                         obs[i].knownGhost = true;
                         obs[i].ghost = eGhost;
 
@@ -1114,6 +1118,7 @@ private:
         snap.aliveTanks = std::max(tankPosCount, machine_.CountAliveTanks());
         snap.minTankDist = minTankDist;
         machine_.Update(snap);
+        if (cfg.debugLog && parsed.serverSentWaveHud) LogServerComparison(parsed);
 
         if (cfg.debugLog && (tickMs - lastDiagLogMs_) >= 2000) {
             lastDiagLogMs_ = tickMs;
@@ -1129,6 +1134,43 @@ private:
                      parsed.serverSentWaveHud ? 1 : 0, everSawInfectedResourceAlive_ ? 1 : 0,
                      machine_.PendingTeleportCount(), machine_.CarryoverQueueEstimate(), biledCount);
         }
+    }
+
+    // With `l4n_anne_wave_debug 1` and the server's own wave HUD on screen (nexthud / spectator), write every
+    // disagreement to the log, so accuracy can be checked after a session.
+    void LogServerComparison(const ParsedHudInfo& hud) {
+        if (hud.serverWave == ServerWaveText::None) return;
+        const WaveDisplay d = machine_.GetDisplay(gameClock_);
+        ServerWaveText est = ServerWaveText::Idle;
+        if (d.phase == WavePhase::KillPhase) est = ServerWaveText::Kill;
+        else if (d.phase == WavePhase::Countdown) est = ServerWaveText::Countdown;
+        else if (d.phase == WavePhase::AntiBaitHold) est = ServerWaveText::Hold;
+
+        double diff = 0.0;
+        bool off = (est != hud.serverWave);
+        if (!off && est == ServerWaveText::Countdown) {
+            diff = d.remaining - hud.serverRemaining;
+            off = std::fabs(diff) > 0.35;
+        }
+        if (off && cmpOffSince_ < 0.0) cmpOffSince_ = gameClock_;
+        if (!off) {
+            if (cmpOffLogged_) DebugLog("CMP ok t=%.2f lasted=%.2f", gameClock_, gameClock_ - cmpOffSince_);
+            cmpOffSince_ = -1.0;
+            cmpOffLogged_ = false;
+            cmpOffKey_ = -1;
+            return;
+        }
+        // The server text refreshes ~8 times a second, so ignore anything shorter than 0.35s.
+        if (gameClock_ - cmpOffSince_ < 0.35) return;
+        const int key = static_cast<int>(hud.serverWave) * 10 + static_cast<int>(est);
+        if (key == cmpOffKey_) return;
+        cmpOffKey_ = key;
+        cmpOffLogged_ = true;
+        static const char* const kNames[] = { "none", "idle", "kill", "cd", "hold" };
+        DebugLog("CMP off t=%.2f srv=%s %.1f n=%d | est=%s %.1f n=%d | d=%+.2f ab=%d wave=%d",
+                 gameClock_, kNames[static_cast<int>(hud.serverWave)], hud.serverRemaining, hud.serverAlive,
+                 kNames[static_cast<int>(est)], d.remaining, d.aliveSpecials, diff,
+                 static_cast<int>(machine_.GetAntiBaitState()), d.waveIndex);
     }
 
     static bool IsValidHandle(int h) {
@@ -1345,6 +1387,9 @@ private:
     double displayClock_ = 0.0;
     ULONGLONG lastPollMs_ = 0;
     ULONGLONG lastDiagLogMs_ = 0;
+    double cmpOffSince_ = -1.0;
+    bool cmpOffLogged_ = false;
+    int cmpOffKey_ = -1;
     bool everSawInfectedResourceAlive_ = false;
     int localTeam_ = 0;
 

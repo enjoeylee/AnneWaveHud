@@ -34,11 +34,15 @@ static constexpr double kAlarmCarHoldSecs       = 10.0;
 // e.g. 3-8s in elevators or tight holds). 12s safely covers elevator/hold retries without leaking across waves.
 static constexpr double kTeleportTokenTtl       = 12.0;
 static constexpr double kBileEventFallbackSecs  = 22.0;
-// Empirical median Nav-search + network lead time between server StartWave() (Timer_CheckSpawnWindow tick)
-// and client receiving the first SI player_spawn of the new wave (tuned against 4h+ live 100-tick Anne logs).
-static constexpr double kDefaultWaveSpawnLead   = 0.06;
-// Wave 1 builds the round's initial Nav ring, adding ~40ms over steady-state wave spawns.
-static constexpr double kWave1SpawnLead         = 0.10;
+// Lead time between the server's StartWave() (Timer_CheckSpawnWindow tick) and the client receiving the first
+// SI player_spawn of that wave. Re-measured over 304 releases in live games: the first
+// spawn lands 0.035s (p5..p95 = -0.02..+0.07s) after the true tick, for wave 1 as well. The old 0.06s / 0.10s
+// left our 1.0s check grid 0.02-0.09s early, so a kill inside that gap missed our tick but not the server's
+// and Countdown started one whole second late (8 of the 171 low-SI triggers in that sample).
+static constexpr double kDefaultWaveSpawnLead   = 0.035;
+static constexpr double kWave1SpawnLead         = 0.035;
+// Predicted deadline -> "kill phase" on screen when no spawn has arrived yet and no Anti-Bait hold is expected.
+static constexpr double kDeadlineDisplayGrace   = 0.15;
 // Tolerance for integer-second threshold checks on the 1.0s check grid; prevents IEEE-754 1-ULP
 // rounding across power-of-2 clock boundaries (e.g. 2048s/4096s/8192s) from turning an 8.0s
 // CheckWindow or 16.0s Countdown into 9.0s / 17.0s.
@@ -52,6 +56,9 @@ static constexpr double kUnresolvedSpawnTtl     = 0.85;
 // so heavy 10-14 SI wave bursts don't briefly dip N -> N-1 -> N before m_bAlive==1 replicates.
 static constexpr double kFreshSpawnResourceGrace    = 0.45;
 static constexpr double kFreshSpawnBotResourceGrace = 0.80;
+// Same idea for a live entity that still reads dead right after player_spawn (a reused slot whose new
+// C_TerrorPlayer state has not replicated), used only while player_death is not known to reach this client.
+static constexpr double kFreshSpawnEntityGrace      = 0.12;
 
 enum class WavePhase {
     Idle = 0,         // Saferoom / round not started ("--")
@@ -121,6 +128,7 @@ struct SlotObservation {
     bool knownGhost = false;
     bool ghost = false;
     bool entityConfirmedDead = false; // true only when live non-dormant C_TerrorPlayer confirms dead
+    bool entityConfirmedAlive = false; // true only when live non-dormant C_TerrorPlayer confirms alive
 };
 
 struct WorldSnapshot {
@@ -161,6 +169,7 @@ public:
         hasCheckGrid_ = false;
         saferoomLeftAt_ = -1.0;
         saferoomLeftFromEvent_ = false;
+        saferoomLeftHint_ = false;
         lastObservedLeftSafe_ = false;
         hasFirstSnapshot_ = false;
         hasInitializedSlots_ = false;
@@ -179,7 +188,9 @@ public:
         waveAliveBeforeStart_ = 0;
         peakAliveInWave_ = 0;
         carryoverQueueEstimate_ = 0;
-        consecutiveLateNavCount_ = 0;
+        gridConfirmCount_ = 0;
+        lateGridResidual_ = -1.0;
+        deadlineHoldPlausible_ = false;
 
         idleBurstCount_ = 0;
         idleBurstFirstTime_ = 0.0;
@@ -260,10 +271,23 @@ public:
     }
 
     void OnLeftSafeArea(double now) {
-        if (phase_ == WavePhase::Idle && saferoomLeftAt_ < 0.0) {
+        if (phase_ == WavePhase::Idle && (saferoomLeftAt_ < 0.0 || saferoomLeftHint_)) {
             saferoomLeftAt_ = now;
             saferoomLeftFromEvent_ = true;
+            saferoomLeftHint_ = false;
             lastObservedLeftSafe_ = true;
+            idleBurstCount_ = 0;
+        }
+    }
+
+    // player_left_safe_area (Director's first survivor out). Unlike player_left_start_area it never starts a
+    // wave by itself (it also fires while the server is still waiting for players); it only dates the start so
+    // a Wave 1 whose first SI needs 1-4s to find a spot is anchored to the real server start.
+    void OnLeftSafeAreaHint(double now) {
+        if (phase_ == WavePhase::Idle && saferoomLeftAt_ < 0.0) {
+            saferoomLeftAt_ = now;
+            saferoomLeftFromEvent_ = false;
+            saferoomLeftHint_ = true;
             idleBurstCount_ = 0;
         }
     }
@@ -345,7 +369,9 @@ public:
         s.isTank = false;
         s.isGhost = false;
         s.wasNormalSiAtDeath = false;
+        s.deathFromEvent = false;
         s.seenResourceAlive = false;
+        s.seenEntityAlive = false;
         s.seenResourceConnected = false;
         s.userId = userId;
         s.spawnTime = now;
@@ -376,10 +402,12 @@ public:
         TrackedSlot& s = slots_[slot];
         if (userId == 0 || s.userId == 0 || s.userId == userId) {
             if (s.activeNormalSi || s.isTank) {
+                deathEventsReachClient_ = true;
                 s.wasNormalSiAtDeath = s.activeNormalSi && !s.isTank && !s.isGhost;
                 s.activeNormalSi = false;
                 s.isTank = false;
                 s.isGhost = false;
+                s.deathFromEvent = true;
                 s.lastDeathTime = now;
             }
         }
@@ -437,8 +465,12 @@ public:
                 if (o.connected && (o.team == 0 || o.team == 3) &&
                     (s.userId == 0 || o.userId == 0 || o.userId == s.userId)) {
                     s.seenResourceConnected = true;
+                    // Keep the two sources apart: an entity seen alive must not make a stale
+                    // DT_TerrorPlayerResource::m_bAlive==0 (2.5 Hz) look like a 1->0 death. That used to
+                    // drop about half of every wave for 0.4s right after it spawned.
                     if (o.team == 3 && o.knownAlive && o.alive) {
-                        s.seenResourceAlive = true;
+                        if (o.entityConfirmedAlive) s.seenEntityAlive = true;
+                        else s.seenResourceAlive = true;
                     }
                 }
 
@@ -481,10 +513,17 @@ public:
                     s.seenResourceAlive = false;
                     s.isGhost = true;
                 } else if (o.knownAlive && !o.alive) {
-                    // Ignore stale DT_TerrorPlayerResource::m_bAlive==0 during the fresh-spawn grace
-                    // window after player_spawn on a reused slot unless a live non-dormant entity
-                    // confirms death or we already observed m_bAlive==1 for this bot.
-                    if (o.entityConfirmedDead || s.seenResourceAlive || (now - s.spawnTime) >= freshGrace) {
+                    // Ignore stale DT_TerrorPlayerResource::m_bAlive==0 (and a C_TerrorPlayer that still
+                    // reads dead) during the fresh-spawn grace window after player_spawn on a reused slot,
+                    // unless that same source already reported this bot alive. Real deaths in that window
+                    // arrive as player_death anyway.
+                    const double entityGrace =
+                        (deathEventsReachClient_ || !killFeedActive) ? freshGrace : kFreshSpawnEntityGrace;
+                    const bool deathBelievable = o.entityConfirmedDead
+                        ? (s.seenEntityAlive || (now - s.spawnTime) >= entityGrace)
+                        : (s.seenResourceAlive || (now - s.spawnTime) >= freshGrace);
+                    if (deathBelievable) {
+                        s.deathFromEvent = false;
                         s.wasNormalSiAtDeath = true;
                         s.activeNormalSi = false;
                         s.seenResourceAlive = false;
@@ -544,7 +583,9 @@ public:
                         s.isTank = false;
                         s.isGhost = false;
                         s.wasNormalSiAtDeath = false;
-                        s.seenResourceAlive = (o.team == 3 && o.knownAlive && o.alive);
+                        s.deathFromEvent = false;
+                        s.seenEntityAlive = o.entityConfirmedAlive;
+                        s.seenResourceAlive = (o.team == 3 && o.knownAlive && o.alive && !o.entityConfirmedAlive);
                         s.seenResourceConnected = true;
                         s.userId = o.userId;
                         s.spawnTime = now;
@@ -570,17 +611,27 @@ public:
                         s.spawnTime = now;
                     }
                 } else if (!isTank && isNormal && isAlive && !isGhost) {
-                    // Avoid resurrecting a slot we literally just recorded dying in the last 0.4s with same userId
-                    if (!(s.userId == o.userId && s.lastDeathTime > 0.0 && (now - s.lastDeathTime) < 0.4)) {
+                    // Avoid resurrecting a slot we literally just recorded dying in the last 0.4s with same userId.
+                    // A bot whose player_death event we received stays dead (its m_bAlive==1 is only stale).
+                    const bool sameUser = (s.userId == o.userId);
+                    const double deadFor = now - s.lastDeathTime;
+                    const bool sameBotKilledByEvent = sameUser && o.userId != 0 && o.fakePlayer &&
+                                                      s.deathFromEvent && deadFor < 3.0;
+                    if (!sameBotKilledByEvent && !(sameUser && s.lastDeathTime > 0.0 && deadFor < 0.4)) {
                         if (o.userId == 0) PopOldestUnresolvedSpawn(now);
+                        // Same bot alive again without a player_death: the earlier "death" was a misread, so
+                        // this is not a new spawn (counting it twice ends the wave's spawn burst too early).
+                        const bool misreadDeath = sameUser && o.userId != 0 && o.fakePlayer && s.wasNormalSiAtDeath;
                         s.activeNormalSi = true;
                         s.isGhost = false;
                         s.wasNormalSiAtDeath = false;
-                        s.seenResourceAlive = (o.knownAlive && o.alive);
+                        s.deathFromEvent = false;
+                        s.seenEntityAlive = o.entityConfirmedAlive;
+                        s.seenResourceAlive = (o.knownAlive && o.alive && !o.entityConfirmedAlive);
                         s.seenResourceConnected = o.connected;
                         s.userId = o.userId;
                         s.spawnTime = now;
-                        HandleNormalSiSpawn(now);
+                        if (!misreadDeath) HandleNormalSiSpawn(now);
                     }
                 }
             }
@@ -616,8 +667,12 @@ public:
             }
         } else {
             if (!lastObservedLeftSafe_ && snap.hasLeftSafeArea && phase_ == WavePhase::Idle) {
-                saferoomLeftAt_ = now;
-                saferoomLeftFromEvent_ = false;
+                // The 2.5 Hz poll trails player_left_safe_area; keep the event's date when we have it.
+                if (!(saferoomLeftHint_ && (now - saferoomLeftAt_) <= 1.0)) {
+                    saferoomLeftAt_ = now;
+                    saferoomLeftFromEvent_ = false;
+                    saferoomLeftHint_ = false;
+                }
                 idleBurstCount_ = 0;
             }
             lastObservedLeftSafe_ = snap.hasLeftSafeArea;
@@ -682,7 +737,7 @@ public:
                 // server already started Wave N+1 in KillPhase with spawns queued until doors open;
                 // do NOT infer AntiBaitHold or re-anchor waveStartTime_ when doors open later.
                 StartWave(deadlineReachedAt_, 0, curAlive);
-            } else if (pastDeadline >= 1.4) {
+            } else {
                 const bool abEligible =
                     cfg_.antiBaitEnabled &&
                     !elevatorMoving &&
@@ -692,7 +747,12 @@ public:
                     abActiveCount_ >= 2 &&
                     abVulnerableCount_ == 0 &&
                     abTeamHolding_;
+                // Only when the team really has been camping does "no spawn at 0.0s" hint at an Anti-Bait
+                // hold; otherwise the server has already opened the wave and is still looking for a spot.
+                deadlineHoldPlausible_ =
+                    abEligible && (now - abLastProgressTime_) >= (kAntiBaitWindow - 3.0);
                 const bool plausibleAntiBait =
+                    pastDeadline >= 1.4 &&
                     abEligible &&
                     ((now - abLastProgressTime_) >= (kAntiBaitWindow - 3.0) ||
                      (pastDeadline >= 2.2 &&
@@ -725,6 +785,13 @@ public:
         if (phase_ == WavePhase::Countdown) {
             const double rem = cfg_.spawnInterval - (now - timerStartTime_);
             d.remaining = (rem > 0.0) ? rem : 0.0;
+            // Deadline passed without a hold: the server is already in the next wave's kill phase even though
+            // its first SI may need another 1-3s to find a spawn spot (wave timing stays on the deadline).
+            if (deadlineReachedAt_ >= 0.0 && (now - deadlineReachedAt_) >= kDeadlineDisplayGrace &&
+                !deadlineHoldPlausible_ && !ShouldHoldWave(now)) {
+                d.phase = WavePhase::KillPhase;
+                d.remaining = -1.0;
+            }
         } else {
             d.remaining = -1.0;
         }
@@ -769,7 +836,9 @@ private:
         bool isGhost = false;
         bool wasNormalSiAtDeath = false;
         bool seenResourceAlive = false;
+        bool seenEntityAlive = false;
         bool seenResourceConnected = false;
+        bool deathFromEvent = false;
         double spawnTime = 0.0;
         double lastDeathTime = -100.0;
     };
@@ -789,29 +858,51 @@ private:
         return n;
     }
 
-    // Snap an observed wave-release firstSpawnTime onto the server's repeating 1.0s Timer_CheckSpawnWindow
-    // grid (`gST.hCheck` is created once per round in Timer_SpawnFirstWave and NEVER reset on StartWave()).
-    // Without this, each wave's ~0.06-0.15s Nav-search spawn delay shifts nextCheckTick_ later than the
-    // server's tick, causing kills in that ~0.1s gap to trigger Countdown 1 full tick (0.9-1.0s) early.
+    // The server's 1.0s Timer_CheckSpawnWindow (`gST.hCheck`) is created once per round and NEVER reset by
+    // StartWave(), so its phase is one constant per round that every release re-measures (its first spawn lands
+    // kDefaultWaveSpawnLead after a tick). `residual` is that measurement minus our grid.
+    static double GridCorrection(double residual) {
+        if (residual < -0.04) return residual * 0.8;              // SI cannot spawn before the release: we run late
+        if (residual <= 0.08) return residual * 0.35;             // normal Nav-search jitter
+        if (residual <= 0.40) return residual * 0.7;              // we run early
+        return residual * 0.5;                                    // early grid or a slow Nav search
+    }
+
+    // Snap an observed wave-release firstSpawnTime onto the server's check grid.
     double AnchorToServerCheckGrid(double firstSpawnTime, bool allowExistingGridSnap) const {
-        if (allowExistingGridSnap && hasCheckGrid_ && nextCheckTick_ > 0.0) {
-            // Find the nearest 1.0s grid tick at or just before firstSpawnTime
-            const double steps = std::floor(firstSpawnTime - nextCheckTick_);
-            double gridTick = nextCheckTick_ + steps;
-            // Adjust in case of floating-point boundary
-            while (gridTick + 1.0 <= firstSpawnTime + 1e-6) gridTick += 1.0;
-            while (gridTick > firstSpawnTime + 1e-6) gridTick -= 1.0;
-            const double navDelay = firstSpawnTime - gridTick;
-            if (navDelay >= 0.0 && navDelay <= 0.16) {
-                // Normal Nav-search delay after server Timer_CheckSpawnWindow tick -> preserve exact grid!
-                return gridTick;
-            }
-            if (navDelay > 0.16 && navDelay <= 0.55) {
-                // Smoothly pull phase forward when our grid is consistently early (e.g. -0.2s drift)
-                return gridTick + (navDelay - kDefaultWaveSpawnLead) * 0.35;
-            }
+        const double est = std::max(0.0, firstSpawnTime - kDefaultWaveSpawnLead);
+        if (!allowExistingGridSnap || !hasCheckGrid_ || nextCheckTick_ <= 0.0) return est;
+        const double nearest = nextCheckTick_ + std::round(est - nextCheckTick_);
+        const double residual = est - nearest;
+        if (std::fabs(residual) <= 0.16) return nearest + GridCorrection(residual);
+        // Too far off to be jitter. A grid that several releases have confirmed wins over one spawn that may be
+        // a straggler or a slow Nav search; an unconfirmed one follows the spawn.
+        if (gridConfirmCount_ >= 1) return (residual > 0.0) ? nearest : nearest - 1.0;
+        if (residual > 0.0) return nearest + residual * 0.35;
+        return est;
+    }
+
+    // True when the grid is trustworthy and this first spawn lies clearly between two of its ticks. First spawns
+    // land within 0.1s of a tick (or a whole retry later), so the release itself was not on a tick.
+    bool IsBetweenCheckTicks(double firstSpawnTime) const {
+        if (!hasCheckGrid_ || nextCheckTick_ <= 0.0 || gridConfirmCount_ < 1) return false;
+        const double offset = firstSpawnTime - kDefaultWaveSpawnLead - nextCheckTick_;
+        return std::fabs(offset - std::round(offset)) > 0.16;
+    }
+
+    // Wave start that is NOT on a check tick (event pressure ends a hold at once): keep the round's grid.
+    void StartWaveOffGrid(double startTime, int initialSpawnedCount, int aliveBefore, double lastSpawnTime = -1.0) {
+        const bool keep = hasCheckGrid_ && nextCheckTick_ > 0.0;
+        const double gridTick = nextCheckTick_;
+        startTime = std::max(0.0, startTime);
+        StartWave(startTime, initialSpawnedCount, aliveBefore, lastSpawnTime);
+        if (keep) {
+            const double back = std::ceil(gridTick - (startTime + 0.02));
+            checkGridOrigin_ = gridTick - back;
+            if (checkGridOrigin_ <= startTime + 0.02) checkGridOrigin_ += 1.0;
+            checkGridStep_ = 0;
+            nextCheckTick_ = checkGridOrigin_;
         }
-        return std::max(0.0, firstSpawnTime - kDefaultWaveSpawnLead);
     }
 
     void PruneTeleports(double now) {
@@ -930,12 +1021,14 @@ private:
         pressureObserved_ = false;
         holdReleaseSince_ = 0.0;
         deadlineReachedAt_ = -1.0;
+        deadlineHoldPlausible_ = false;
         idleBurstCount_ = 0;
         midBurstCount_ = 0;
         antiBaitBurstCount_ = 0;
         syncBurstCount_ = 0;
         saferoomLeftAt_ = -1.0;
         saferoomLeftFromEvent_ = false;
+        saferoomLeftHint_ = false;
         wave1SyntheticNoSpawn_ = false;
 
         // Fresh Anti-Bait cycle on wave start (matching AntiBait_OnWaveStart)
@@ -1008,11 +1101,62 @@ private:
                            (cfg_.siLimit > 0 && aliveNow >= cfg_.siLimit)));
 
         if (antiBaitBurstCount_ >= need && netAliveGrew) {
-            const double anchoredStart = AnchorToServerCheckGrid(antiBaitBurstFirstTime_, true);
-            StartWave(anchoredStart, antiBaitBurstCount_, antiBaitBurstAliveBefore_, now);
+            if (IsEventPressureActive(now) || IsBetweenCheckTicks(antiBaitBurstFirstTime_)) {
+                // Event pressure releases a hold instantly, between two check ticks.
+                StartWaveOffGrid(antiBaitBurstFirstTime_ - kDefaultWaveSpawnLead, antiBaitBurstCount_,
+                                 antiBaitBurstAliveBefore_, now);
+            } else {
+                const double anchoredStart = AnchorToServerCheckGrid(antiBaitBurstFirstTime_, true);
+                StartWave(anchoredStart, antiBaitBurstCount_, antiBaitBurstAliveBefore_, now);
+            }
             return true;
         }
         return false;
+    }
+
+    // Wave N+1 released at (or near) the predicted Countdown deadline; firstSpawnTime is its first SI.
+    void ReleaseFromCountdown(double deadline, double firstSpawnTime, int spawnedCount, int aliveBefore,
+                              double now, bool spawnMayBeStraggler) {
+        const double residual = firstSpawnTime - kDefaultWaveSpawnLead - deadline;
+        double start = deadline;
+        bool delayedNav = false;
+        if (residual > 0.80) {
+            if (residual <= 4.5) {
+                // WaveDecider already called StartWave() at `deadline`; its first SI is late because no Nav spot
+                // qualified (inf_spawn_nav_band_timeout = 3.0s). Keep `deadline` so CheckWindow stays aligned.
+                // A whole number of seconds also fits a release we predicted some ticks too early, so let
+                // MaybeReanchorDelayedNavBurst move the start if an instant full-cap wave arrives.
+                delayedNav = std::fabs(residual - std::round(residual)) <= 0.15;
+            } else {
+                start = firstSpawnTime - kDefaultWaveSpawnLead; // genuine multi-second desync
+            }
+        } else if (!spawnMayBeStraggler) {
+            if (residual < -0.5) {
+                // We entered Countdown on a later check tick than the server did: same grid, whole ticks off.
+                const double ticks = std::round(residual);
+                const double rest = residual - ticks;
+                if (std::fabs(rest) <= 0.25) start = deadline + ticks + GridCorrection(rest);
+                else if (gridConfirmCount_ >= 2) start = deadline + std::floor(residual);
+                else start = firstSpawnTime - kDefaultWaveSpawnLead;
+            } else if (residual < -0.3) {
+                start = firstSpawnTime - kDefaultWaveSpawnLead;
+            } else if (residual <= 0.16 || gridConfirmCount_ < 2) {
+                start = deadline + GridCorrection(residual);
+                lateGridResidual_ = -1.0;
+                if (std::fabs(residual) <= 0.16) ++gridConfirmCount_;
+            } else if (lateGridResidual_ >= 0.0 && std::fabs(residual - lateGridResidual_) <= 0.12) {
+                start = deadline + std::min(residual, lateGridResidual_); // late twice by the same amount
+                lateGridResidual_ = -1.0;
+                gridConfirmCount_ = 1;
+            } else {
+                lateGridResidual_ = residual; // the grid is confirmed: this Nav search was slow
+            }
+        }
+        StartWave(std::max(0.0, start), spawnedCount, aliveBefore, now);
+        if (delayedNav) {
+            waveAnchoredFromDelayedNav_ = true;
+            waveFirstSpawnTime_ = firstSpawnTime;
+        }
     }
 
     void HandleNormalSiSpawn(double now) {
@@ -1039,18 +1183,22 @@ private:
                 }
                 return;
             }
-            // Wave 1 started: only clamp against [saferoomLeftAt_ + 0.10, saferoomLeftAt_ + 0.18]
+            // Wave 1 started: only clamp against [saferoomLeftAt_ + 0.10, saferoomLeftAt_ + 0.21]
             // when saferoomLeftAt_ came from the instant player_left_start_area event (NOT from a
             // 2.5 Hz DT_TerrorPlayerResource poll that can lag up to 400ms and push Wave 1 late).
-            // Subtract steady-state Nav lead (0.06s) rather than 0.12s so 100-tick Nav-graph maps
-            // don't start 60-100ms early across the entire map.
+            // Subtract the measured first-spawn lead (see kDefaultWaveSpawnLead) so the whole round's check
+            // grid doesn't start 60-100ms early.
             double wave1Start = now;
             if (saferoomLeftFromEvent_ && saferoomLeftAt_ >= 0.0 &&
                 now >= saferoomLeftAt_ && (now - saferoomLeftAt_) <= 0.85) {
                 const double earliestFirstWave = saferoomLeftAt_ + 0.10;
-                const double latestFirstWave   = saferoomLeftAt_ + 0.18;
+                const double latestFirstWave   = saferoomLeftAt_ + 0.21; // 0.1s timer on SourceMod's 10 Hz think
                 const double estFromSpawn      = std::max(0.0, now - kDefaultWaveSpawnLead);
                 wave1Start = std::min(now, std::clamp(estFromSpawn, earliestFirstWave, latestFirstWave));
+            } else if (saferoomLeftAt_ >= 0.0 && (now - saferoomLeftAt_) > 0.85 && (now - saferoomLeftAt_) <= 4.5) {
+                // The server opened Wave 1 right after the team left, but its first SI needed 1-4s to find a
+                // spot. The m_hasAnySurvivorLeftSafeArea poll itself trails by ~0.2s; the event does not.
+                wave1Start = saferoomLeftAt_ + (saferoomLeftHint_ ? 0.15 : -0.05);
             } else {
                 wave1Start = std::max(0.0, now - kWave1SpawnLead);
             }
@@ -1138,77 +1286,40 @@ private:
                     return;
                 }
                 // Close to or past deadline (normal release expected)
-                if (remaining > 0.3 && ConsumeTeleportToken(now)) return;
-                bool usedDelayedNavAnchor = false;
-                auto anchorCountdownRelease = [&](double firstSpawnTime) -> double {
-                    const double navDelay = firstSpawnTime - deadline;
-                    if (navDelay >= 0.0 && navDelay <= 0.085) {
-                        // Server released on exact deadline tick; preserve 1.0s Timer_CheckSpawnWindow grid!
-                        consecutiveLateNavCount_ = 0;
-                        return deadline;
-                    }
-                    if (navDelay > 0.085 && navDelay <= 0.16) {
-                        // Single slow-Nav wave preserves exact grid; 2+ consecutive waves >0.085s indicate
-                        // a persistently early grid (~0.04-0.10s early), so smoothly converge forward.
-                        ++consecutiveLateNavCount_;
-                        if (consecutiveLateNavCount_ >= 2) {
-                            return deadline + (navDelay - kDefaultWaveSpawnLead) * 0.45;
-                        }
-                        return deadline;
-                    }
-                    if (navDelay > 0.16 && navDelay <= 0.85) {
-                        // Delayed spawn or slight early grid drift: pull smoothly toward server tick
-                        consecutiveLateNavCount_ = 0;
-                        return deadline + (navDelay - kDefaultWaveSpawnLead) * 0.35;
-                    }
-                    if (navDelay > 0.85 && navDelay <= 4.5 && !ShouldHoldWave(now)) {
-                        // Blocked-Nav / inf_spawn_nav_band_timeout (3.0s) Director fallback:
-                        // Anne's WaveDecider already called StartWave() at `deadline` while directed
-                        // Nav bands timed out before Director spawned the first SI. Tentatively keep
-                        // `deadline` so CheckWindow stays aligned; MaybeReanchorDelayedNavBurst will
-                        // re-anchor onto `firstSpawnTime` if an instant full-cap wave arrives <= 0.90s.
-                        consecutiveLateNavCount_ = 0;
-                        usedDelayedNavAnchor = true;
-                        return deadline;
-                    }
-                    if (navDelay >= -0.04 && navDelay < 0.0) {
-                        // Tiny early jitter (<40ms before deadline): damp pull-back instead of
-                        // ratcheting the whole map -0.07s early on a single fast spawn.
-                        consecutiveLateNavCount_ = 0;
-                        return std::max(0.0, deadline + (navDelay - kDefaultWaveSpawnLead) * 0.35);
-                    }
-                    // Wave spawned clearly BEFORE predicted deadline (< -0.04s -> our grid was late!)
-                    // or > 4.5s past deadline (genuine multi-second early desync): re-anchor directly.
-                    consecutiveLateNavCount_ = 0;
-                    return std::max(0.0, firstSpawnTime - kDefaultWaveSpawnLead);
-                };
-                if (remaining > 0.5 && cfg_.siLimit >= 4 && (cfg_.siLimit - std::max(0, aliveNow - 1)) >= 3) {
-                    // Between 0.5s and 2.0s before deadline, wait for a 2nd spawn so a single
-                    // stray/admin SI doesn't jump the gun by 1.5s.
+                if (remaining > 0.12 && ConsumeTeleportToken(now)) return;
+                const int aliveBefore = std::max(0, aliveNow - 1);
+                const bool fewOpenSlots = cfg_.siLimit >= 4 && (cfg_.siLimit - aliveBefore) < 3;
+                // Near-full cap: 1-2 respawns before the deadline are stragglers, never the next wave.
+                if (fewOpenSlots && remaining > 0.12) return;
+
+                // Wait for a 2nd spawn when one alone proves little: well before the deadline (stray/admin
+                // SI, teleport swap), or after it while the server may be holding the wave.
+                const bool ambiguousSingle =
+                    (remaining > 0.12 && cfg_.siLimit >= 4) ||
+                    (remaining < -0.6 && cfg_.siLimit >= 4 && !fewOpenSlots && IsHoldFormation(now) &&
+                     (now - abLastProgressTime_) >= (kAntiBaitWindow - 5.0));
+                if (ambiguousSingle) {
+                    if (remaining < 0.0 && ConsumeTeleportToken(now)) return;
                     if (midBurstCount_ == 0 || (now - midBurstLastTime_) > 1.5) {
                         midBurstCount_ = 1;
                         midBurstFirstTime_ = now;
-                        midBurstAliveBefore_ = std::max(0, aliveNow - 1);
+                        midBurstAliveBefore_ = aliveBefore;
                     } else {
                         ++midBurstCount_;
                     }
                     midBurstLastTime_ = now;
-                    if (midBurstCount_ >= 2) {
-                        const double anchoredStart = anchorCountdownRelease(midBurstFirstTime_);
-                        StartWave(anchoredStart, midBurstCount_, midBurstAliveBefore_, now);
-                        if (usedDelayedNavAnchor) {
-                            waveAnchoredFromDelayedNav_ = true;
-                            waveFirstSpawnTime_ = midBurstFirstTime_;
-                        }
-                    }
+                    if (midBurstCount_ < 2 || aliveNow <= midBurstAliveBefore_ + 1) return;
+                    ReleaseFromCountdown(deadline, midBurstFirstTime_, midBurstCount_, midBurstAliveBefore_, now, false);
                     return;
                 }
-                const double anchoredStart = anchorCountdownRelease(now);
-                StartWave(anchoredStart, 1, std::max(0, aliveNow - 1), now);
-                if (usedDelayedNavAnchor) {
-                    waveAnchoredFromDelayedNav_ = true;
-                    waveFirstSpawnTime_ = now;
+                // A first spawn that came just before the deadline (held back above) dates the release.
+                if (midBurstCount_ > 0 && midBurstFirstTime_ >= deadline - 0.35 &&
+                    (now - midBurstLastTime_) <= 1.5 && aliveNow > midBurstAliveBefore_ + 1) {
+                    ReleaseFromCountdown(deadline, midBurstFirstTime_, midBurstCount_ + 1, midBurstAliveBefore_,
+                                         now, fewOpenSlots);
+                    return;
                 }
+                ReleaseFromCountdown(deadline, now, 1, aliveBefore, now, fewOpenSlots);
                 return;
             }
 
@@ -1238,7 +1349,7 @@ private:
             const int expectedFresh = std::max(1, cfg_.siLimit - midBurstAliveBefore_);
             // When 4+ SI limit is active and <= 2 slots are open (e.g. 8/10 or 9/10 already alive),
             // 1-2 spawns mid-Countdown cannot be reliably distinguished from teleports/stragglers
-            // and must NEVER abort a rigid 16s Countdown (fixes 1:48:29 & 1:58:57 8-9s jumps).
+            // and must NEVER abort a rigid 16s Countdown (fixes 8-9s jumps).
             if (cfg_.siLimit >= 4 && expectedFresh < 3) {
                 return;
             }
@@ -1271,6 +1382,9 @@ private:
 
     void UpdateWaveBurstCompletion(double atTime) {
         if (waveBurstDone_ || phase_ != WavePhase::KillPhase) return;
+        // Check ticks replayed after a late first spawn (wave anchored in the past) predate the burst: nobody
+        // was alive yet, which must not read as "everyone already killed".
+        if (lastWaveSpawnTime_ > atTime + 1e-6) return;
         const int alive = CountAliveNormalSiAt(atTime);
         if (waveSpawnedCount_ >= expectedWaveBudget_ || (cfg_.siLimit > 0 && alive >= cfg_.siLimit)) {
             waveBurstDone_ = true;
@@ -1347,7 +1461,11 @@ private:
             pressureObserved_ = ShouldPrepareBreachWave();
 
             if (timerElapsed >= cfg_.spawnInterval - kTimeEps) {
-                if (deadlineReachedAt_ < 0.0) deadlineReachedAt_ = tickTime;
+                if (deadlineReachedAt_ < 0.0) {
+                    deadlineReachedAt_ = tickTime;
+                    deadlineHoldPlausible_ = IsHoldFormation(tickTime) &&
+                        (tickTime - abLastProgressTime_) >= (kAntiBaitWindow - 3.0);
+                }
                 if (pressureObserved_ && ShouldHoldWave(tickTime)) {
                     EnterAntiBaitHold();
                 }
@@ -1429,7 +1547,7 @@ private:
         if (phase_ == WavePhase::AntiBaitHold) {
             const int curAlive = CountAliveNormalSi();
             if (cfg_.siLimit > 0 && curAlive >= cfg_.siLimit) {
-                StartWave(now, 0, curAlive);
+                StartWaveOffGrid(now, 0, curAlive);
             }
         }
     }
@@ -1776,6 +1894,13 @@ private:
         return cfg_.antiBaitEnabled && abState_ == AntiBaitState::Pressure;
     }
 
+    // Clustered, unharmed team with nothing suppressing Anti-Bait: the server *could* be holding the wave.
+    bool IsHoldFormation(double now) const {
+        return cfg_.antiBaitEnabled && !IsEventPressureActive(now) && abState_ != AntiBaitState::Paused &&
+               !(abElevatorMovingUntil_ > 0.0 && now < abElevatorMovingUntil_) &&
+               CountAliveTanks() == 0 && abActiveCount_ >= 2 && abVulnerableCount_ == 0 && abTeamHolding_;
+    }
+
     bool ShouldHoldWave(double now) const {
         if (!cfg_.antiBaitEnabled) return false;
         if (abElevatorMovingUntil_ > 0.0 && now < abElevatorMovingUntil_) return false;
@@ -1796,6 +1921,7 @@ private:
     bool hasCheckGrid_ = false;
     double saferoomLeftAt_ = -1.0;
     bool saferoomLeftFromEvent_ = false;
+    bool saferoomLeftHint_ = false;
     bool lastObservedLeftSafe_ = false;
     bool hasFirstSnapshot_ = false;
     bool hasInitializedSlots_ = false;
@@ -1809,7 +1935,9 @@ private:
     int waveAliveBeforeStart_ = 0;
     int peakAliveInWave_ = 0;
     int carryoverQueueEstimate_ = 0;
-    int consecutiveLateNavCount_ = 0;
+    int gridConfirmCount_ = 0;        // Releases this round that agreed with our check grid
+    double lateGridResidual_ = -1.0;  // Last release's lag behind a confirmed grid (two alike = the grid is off)
+    bool deadlineHoldPlausible_ = false;
     bool waveBurstDone_ = false;
     bool waveStartedFromDeadlineFallback_ = false;
     bool waveAnchoredFromDelayedNav_ = false;
@@ -1844,6 +1972,7 @@ private:
     bool finaleActive_ = false;
     bool finiteHordeActive_ = false;
     bool hadLiveDeathEvent_ = false;
+    bool deathEventsReachClient_ = false; // Not cleared by Reset(): a per-client server setting
 
     struct PendingUnresolvedSpawn {
         int userId = 0;
