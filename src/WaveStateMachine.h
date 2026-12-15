@@ -43,6 +43,14 @@ static constexpr double kDefaultWaveSpawnLead   = 0.035;
 static constexpr double kWave1SpawnLead         = 0.035;
 // Predicted deadline -> "kill phase" on screen when no spawn has arrived yet and no Anti-Bait hold is expected.
 static constexpr double kDeadlineDisplayGrace   = 0.15;
+// 2026-12-15 19-36-41.mp4 (303 releases): the first SI is on the client within 0.2s of the deadline 98% of the
+// time; the only later ones were waves stuck without a spawn spot in the c8m4 lift. So a missing first SI is the
+// best hint there is for an Anti-Bait hold, far better than any guess about the team's flow.
+static constexpr double kHoldInferDelay         = 0.50; // no SI this long after the deadline: hold, if the team could be held
+static constexpr double kHoldDisplayDelay       = 0.20; // a predicted hold stays "0.0s" this long (12 of 21 were released at once)
+static constexpr double kMarginalKillWindow     = 0.05; // a kill this close before our check tick may have missed the server's
+static constexpr double kSpawnBlockedMemory     = 15.0; // a lift ride this recent explains a wave without spawns
+static constexpr double kLateNavMax             = 8.0;  // latest a blocked wave may still date from its deadline
 // Tolerance for integer-second threshold checks on the 1.0s check grid; prevents IEEE-754 1-ULP
 // rounding across power-of-2 clock boundaries (e.g. 2048s/4096s/8192s) from turning an 8.0s
 // CheckWindow or 16.0s Countdown into 9.0s / 17.0s.
@@ -191,6 +199,17 @@ public:
         gridConfirmCount_ = 0;
         lateGridResidual_ = -1.0;
         deadlineHoldPlausible_ = false;
+        holdDeadline_ = -1.0;
+        holdInferred_ = false;
+        marginalTrigger_ = false;
+        prevWaveBlocked_ = false;
+        carryoverDoubtful_ = false;
+        pressureStartedAt_ = -1.0;
+        lastLiftMoveAt_ = -1.0;
+        ClearAbsorbedBurst();
+        teamHistoryHead_ = 0;
+        teamHistoryCount_ = 0;
+        teamNow_ = TeamSample{};
 
         idleBurstCount_ = 0;
         idleBurstFirstTime_ = 0.0;
@@ -293,11 +312,13 @@ public:
     }
 
     void OnPanicEventStart(double now) {
+        if (!IsEventPressureActive(now)) pressureStartedAt_ = now;
         panicUntil_ = std::max(panicUntil_, now + kPanicEventHoldSecs);
         OnEventPressureStarted(now);
     }
 
     void OnAlarmCarStart(double now) {
+        if (!IsEventPressureActive(now)) pressureStartedAt_ = now;
         panicUntil_ = std::max(panicUntil_, now + kAlarmCarHoldSecs);
         OnEventPressureStarted(now);
     }
@@ -307,6 +328,7 @@ public:
     }
 
     void OnFinaleStart(double now) {
+        if (!IsEventPressureActive(now)) pressureStartedAt_ = now;
         finaleActive_ = true;
         OnEventPressureStarted(now);
     }
@@ -314,6 +336,7 @@ public:
     bool IsFinaleActive() const { return finaleActive_; }
 
     void OnFiniteHordeState(bool active, double now) {
+        if (active && !IsEventPressureActive(now)) pressureStartedAt_ = now;
         finiteHordeActive_ = active;
         if (active) OnEventPressureStarted(now);
     }
@@ -642,6 +665,7 @@ public:
     void Update(const WorldSnapshot& snap) {
         if (snap.paused) return;
         const double now = snap.now;
+        RecordTeamSample(snap);
 
         if (snap.isFinale && !finaleActive_) {
             OnFinaleStart(now);
@@ -717,55 +741,38 @@ public:
         UpdateWaveBurstCompletion(now);
         MaybeReanchorDelayedNavBurst(now);
 
-        // Live deadline-grace check:
-        // 1) If all M specials are already alive (cap full) and Anti-Bait isn't holding,
-        //    the server started Wave N+1 on time but cannot spawn until a slot frees up.
-        // 2) Otherwise, if countdown reached 0 and no new wave arrived:
-        //    - If Anti-Bait can plausibly be holding (>= 1.4s with near-window stall, or >= 2.2s
-        //      with wide-open cap while healthy team holds), infer AntiBaitHold.
-        //    - Otherwise wait up to 5.5s before falling back to KillPhase (e.g. sealed elevator
-        //      blocking all spawns), and mark waveStartedFromDeadlineFallback_ so a late real wave
-        //      burst immediately self-heals waveStartTime_ instead of looping early across waves.
+        // The countdown is over and no new wave has shown up yet. The server decided at the deadline: either it
+        // opened the wave (its SI normally arrive within 0.2s) or Anti-Bait holds it.
+        // 1) All M specials already alive: the wave opened on time but cannot spawn until a slot frees up.
+        // 2) A wave-sized burst was booked as leftovers of the previous wave: that was the wave, go back to it.
+        // 3) The team could be held (clustered, nobody vulnerable, not 1000u away from where it was 14s ago):
+        //    no SI means a hold.
+        // 4) A lift ride / a previous wave that could not spawn either explains the missing SI: keep the deadline.
+        // 5) Otherwise wait up to 5.5s, then assume the kill phase and let the next burst re-anchor it.
         if (phase_ == WavePhase::Countdown && deadlineReachedAt_ >= 0.0) {
             const int curAlive = CountAliveNormalSi();
-            const double pastDeadline = now - deadlineReachedAt_;
-            const bool elevatorMoving = (abElevatorMovingUntil_ > 0.0 && now < abElevatorMovingUntil_);
+            const double deadline = deadlineReachedAt_;
+            // A kill right before our check tick may have missed the server's: then it is one second behind us.
+            const double pastDeadline = now - deadline - (marginalTrigger_ ? 1.0 : 0.0);
+            const bool blocked = SpawnsLookBlocked(now);
+            const bool eligible = !blocked && !IsAntiBaitEventBlocked(snap) && snap.aliveTanks == 0 && IsHoldFormation(now);
+            const double stalled = now - std::min(abLastProgressTime_, abLastMoveTime_);
+            deadlineHoldPlausible_ = eligible && stalled - (now - deadline) >= kAntiBaitWindow + kAntiBaitHoldConfirm - 0.15;
             if (cfg_.siLimit > 0 && curAlive >= cfg_.siLimit && !ShouldHoldWave(now)) {
-                StartWave(deadlineReachedAt_, 0, curAlive);
-            } else if (elevatorMoving && pastDeadline >= 1.5) {
-                // Team is riding a moving sealed elevator (e.g. c1m1_hotel / c1m4_atrium):
-                // server already started Wave N+1 in KillPhase with spawns queued until doors open;
-                // do NOT infer AntiBaitHold or re-anchor waveStartTime_ when doors open later.
-                StartWave(deadlineReachedAt_, 0, curAlive);
-            } else {
-                const bool abEligible =
-                    cfg_.antiBaitEnabled &&
-                    !elevatorMoving &&
-                    !IsEventPressureActive(now) &&
-                    !IsAntiBaitEventBlocked(snap) &&
-                    snap.aliveTanks == 0 &&
-                    abActiveCount_ >= 2 &&
-                    abVulnerableCount_ == 0 &&
-                    abTeamHolding_;
-                // Only when the team really has been camping does "no spawn at 0.0s" hint at an Anti-Bait
-                // hold; otherwise the server has already opened the wave and is still looking for a spot.
-                deadlineHoldPlausible_ =
-                    abEligible && (now - abLastProgressTime_) >= (kAntiBaitWindow - 3.0);
-                const bool plausibleAntiBait =
-                    pastDeadline >= 1.4 &&
-                    abEligible &&
-                    ((now - abLastProgressTime_) >= (kAntiBaitWindow - 3.0) ||
-                     (pastDeadline >= 2.2 &&
-                      curAlive <= std::max(2, cfg_.siLimit / 4) &&
-                      (now - abLastProgressTime_) >= (kAntiBaitWindow - 5.0)) ||
-                     (pastDeadline >= 3.5 &&
-                      curAlive <= std::max(2, cfg_.siLimit / 4)));
-                if (plausibleAntiBait) {
-                    EnterAntiBaitHold();
-                } else if (pastDeadline >= 5.5) {
-                    StartWave(deadlineReachedAt_, 0, curAlive);
-                    waveStartedFromDeadlineFallback_ = true;
-                }
+                StartWave(deadline, 0, curAlive);
+            } else if (pastDeadline >= kHoldInferDelay && AbsorbedBurstWasAWave(now)) {
+                const double anchored = AnchorToServerCheckGrid(absorbedAt_, true);
+                StartWave(anchored, absorbedSpawns_, absorbedAliveBefore_, absorbedLast_);
+            } else if (pastDeadline >= kHoldInferDelay && deadlineHoldPlausible_) {
+                EnterAntiBaitHold(deadline, true);
+            } else if (pastDeadline >= 1.4 && eligible && stalled - (now - deadline) >= kAntiBaitWindow - 1.0) {
+                EnterAntiBaitHold(deadline, true);
+            } else if (blocked && pastDeadline >= 1.5) {
+                // Spawns stay queued until the doors open; the wave itself is on time, so its CheckWindow is too.
+                StartWave(deadline, 0, curAlive);
+            } else if (pastDeadline >= 5.5) {
+                StartWave(deadline, 0, curAlive);
+                waveStartedFromDeadlineFallback_ = true;
             }
         }
     }
@@ -787,11 +794,19 @@ public:
             d.remaining = (rem > 0.0) ? rem : 0.0;
             // Deadline passed without a hold: the server is already in the next wave's kill phase even though
             // its first SI may need another 1-3s to find a spawn spot (wave timing stays on the deadline).
-            if (deadlineReachedAt_ >= 0.0 && (now - deadlineReachedAt_) >= kDeadlineDisplayGrace &&
-                !deadlineHoldPlausible_ && !ShouldHoldWave(now)) {
+            if (deadlineReachedAt_ >= 0.0 &&
+                (now - deadlineReachedAt_) >= kDeadlineDisplayGrace + (marginalTrigger_ ? 1.0 : 0.0) &&
+                !deadlineHoldPlausible_) {
                 d.phase = WavePhase::KillPhase;
                 d.remaining = -1.0;
             }
+        } else if (phase_ == WavePhase::AntiBaitHold && holdDeadline_ >= 0.0 &&
+                   ((now - holdDeadline_) < kHoldDisplayDelay ||
+                    (antiBaitBurstCount_ > 0 && (antiBaitBurstFirstTime_ - holdDeadline_) < 0.35 &&
+                     (now - antiBaitBurstFirstTime_) < 0.35))) {
+            // Predicted hold, but the wave may still come this instant: no "hold" flicker before its SI arrive.
+            d.phase = WavePhase::Countdown;
+            d.remaining = 0.0;
         } else {
             d.remaining = -1.0;
         }
@@ -843,6 +858,20 @@ private:
         double lastDeathTime = -100.0;
     };
 
+    // Formation of the survivors at one moment (mirrors AntiBait_GetProgressSnapshot).
+    struct TeamSample {
+        double t = -1.0;
+        bool blocked = false;     // AntiBait_IsEventBlocked
+        int active = 0;
+        int vulnerable = 0;
+        bool holding = false;
+        bool spread = true;       // attackable spread
+        float spreadDist = 0.0f;
+        float zRange = 0.0f;
+        float center[3] = { 0.0f, 0.0f, 0.0f };
+        int flowPct = -1;
+    };
+
     // Count normal SI that were alive at `atTime` (prevents poll-overshoot / frame-hitch deaths that
     // occurred strictly AFTER `tickTime` from retroactively triggering an earlier 1.0s server tick).
     int CountAliveNormalSiAt(double atTime) const {
@@ -888,6 +917,65 @@ private:
         if (!hasCheckGrid_ || nextCheckTick_ <= 0.0 || gridConfirmCount_ < 1) return false;
         const double offset = firstSpawnTime - kDefaultWaveSpawnLead - nextCheckTick_;
         return std::fabs(offset - std::round(offset)) > 0.16;
+    }
+
+    // True when this first spawn fits a release on one of the server's check ticks (also when the grid is unknown).
+    // Wave 1 dates the grid only to about 0.1s, so allow more until a second release has confirmed it.
+    bool IsOnCheckTick(double firstSpawnTime) const {
+        if (!hasCheckGrid_ || nextCheckTick_ <= 0.0) return true;
+        const double slack = (gridConfirmCount_ < 1) ? 0.08 : 0.0;
+        const double offset = firstSpawnTime - kDefaultWaveSpawnLead - nextCheckTick_;
+        const double off = offset - std::round(offset);
+        return off >= -0.07 - slack && off <= 0.17 + slack;
+    }
+
+    // SI had nowhere to spawn lately (lift ride, or the previous wave never got one out), so a wave without any
+    // spawns says nothing about Anti-Bait.
+    bool SpawnsLookBlocked(double now) const {
+        return prevWaveBlocked_ || (lastLiftMoveAt_ >= 0.0 && (now - lastLiftMoveAt_) <= kSpawnBlockedMemory);
+    }
+
+    void ClearAbsorbedBurst() {
+        absorbCount_ = 0;
+        absorbFirst_ = 0.0;
+        absorbLast_ = 0.0;
+        absorbAliveBefore_ = 0;
+        absorbedAt_ = 0.0;
+        absorbedLast_ = 0.0;
+        absorbedSpawns_ = 0;
+        absorbedAliveBefore_ = 0;
+    }
+
+    // Waves start on a check tick (or at once when event pressure ends a hold); leftovers of the previous wave come
+    // whenever a spot opens up.
+    bool AbsorbedBurstWasAWave(double now) const {
+        return absorbedAt_ > timerStartTime_ && absorbedAt_ > 0.0 &&
+               LooksLikeRelease(absorbedAt_) && now >= absorbedAt_;
+    }
+
+    bool LooksLikeRelease(double firstSpawnTime) const {
+        const double sincePressure = firstSpawnTime - pressureStartedAt_;
+        return IsOnCheckTick(firstSpawnTime) || (pressureStartedAt_ >= 0.0 && sincePressure >= 0.0 && sincePressure <= 1.5);
+    }
+
+    // Mid-countdown spawns booked as teleports / leftovers of the previous wave. If they come as one wave-sized
+    // burst, remember it: should nothing arrive at our deadline, that burst was the server's wave.
+    void NoteAbsorbedSpawn(double now, int aliveNow) {
+        if (absorbCount_ == 0 || (now - absorbLast_) > 1.5) {
+            absorbCount_ = 1;
+            absorbFirst_ = now;
+            absorbAliveBefore_ = std::max(0, aliveNow - 1);
+        } else {
+            ++absorbCount_;
+        }
+        absorbLast_ = now;
+        const int need = std::max(3, (cfg_.siLimit + 1) / 2);
+        if (cfg_.siLimit >= 4 && absorbCount_ >= need && aliveNow >= absorbAliveBefore_ + need - 1) {
+            absorbedAt_ = absorbFirst_;
+            absorbedLast_ = now;
+            absorbedSpawns_ = absorbCount_;
+            absorbedAliveBefore_ = absorbAliveBefore_;
+        }
     }
 
     // Wave start that is NOT on a check tick (event pressure ends a hold at once): keep the round's grid.
@@ -978,8 +1066,10 @@ private:
         return true;
     }
 
-    void EnterAntiBaitHold() {
+    void EnterAntiBaitHold(double deadline, bool inferred) {
         phase_ = WavePhase::AntiBaitHold;
+        holdDeadline_ = deadline;
+        holdInferred_ = inferred;
         holdReleaseSince_ = 0.0;
         antiBaitBurstCount_ = 0;
         antiBaitBurstFirstTime_ = 0.0;
@@ -1022,6 +1112,10 @@ private:
         holdReleaseSince_ = 0.0;
         deadlineReachedAt_ = -1.0;
         deadlineHoldPlausible_ = false;
+        holdDeadline_ = -1.0;
+        holdInferred_ = false;
+        marginalTrigger_ = false;
+        ClearAbsorbedBurst();
         idleBurstCount_ = 0;
         midBurstCount_ = 0;
         antiBaitBurstCount_ = 0;
@@ -1101,7 +1195,20 @@ private:
                            (cfg_.siLimit > 0 && aliveNow >= cfg_.siLimit)));
 
         if (antiBaitBurstCount_ >= need && netAliveGrew) {
-            if (IsEventPressureActive(now) || IsBetweenCheckTicks(antiBaitBurstFirstTime_)) {
+            const double deadline = (phase_ == WavePhase::Countdown) ? timerStartTime_ + cfg_.spawnInterval : holdDeadline_;
+            const double sinceDeadline = antiBaitBurstFirstTime_ - deadline;
+            if (deadline >= 0.0 && std::fabs(sinceDeadline) <= 0.35) {
+                // The server did not hold after all: an ordinary release on the deadline.
+                ReleaseFromCountdown(deadline, antiBaitBurstFirstTime_, antiBaitBurstCount_, antiBaitBurstAliveBefore_,
+                                     now, false);
+            } else if (deadline >= 0.0 && sinceDeadline > 0.35 && !IsEventPressureActive(now) &&
+                       !IsOnCheckTick(antiBaitBurstFirstTime_) &&
+                       ((SpawnsLookBlocked(deadline) && sinceDeadline <= kLateNavMax) ||
+                        (holdInferred_ && sinceDeadline <= 4.5))) {
+                // A hold ends on a check tick. This burst does not, and SI had nowhere to spawn: the wave opened on
+                // the deadline and only its first SI are late, so its CheckWindow still counts from the deadline.
+                StartWave(deadline, antiBaitBurstCount_, antiBaitBurstAliveBefore_, now);
+            } else if (IsEventPressureActive(now) || IsBetweenCheckTicks(antiBaitBurstFirstTime_)) {
                 // Event pressure releases a hold instantly, between two check ticks.
                 StartWaveOffGrid(antiBaitBurstFirstTime_ - kDefaultWaveSpawnLead, antiBaitBurstCount_,
                                  antiBaitBurstAliveBefore_, now);
@@ -1117,6 +1224,9 @@ private:
     // Wave N+1 released at (or near) the predicted Countdown deadline; firstSpawnTime is its first SI.
     void ReleaseFromCountdown(double deadline, double firstSpawnTime, int spawnedCount, int aliveBefore,
                               double now, bool spawnMayBeStraggler) {
+        // The kill that started this countdown fell right before our check tick and the server only saw it on its
+        // next one: the whole countdown was one tick early.
+        if (marginalTrigger_ && std::fabs(firstSpawnTime - kDefaultWaveSpawnLead - deadline - 1.0) <= 0.25) deadline += 1.0;
         const double residual = firstSpawnTime - kDefaultWaveSpawnLead - deadline;
         double start = deadline;
         bool delayedNav = false;
@@ -1325,13 +1435,25 @@ private:
 
             // Mid-countdown (> 2.0s remaining): Anne's 16s timer is strictly rigid!
             // 1. Consume teleport tokens first (covers TeleportQueue respawns, incl. elevators).
-            if (ConsumeTeleportToken(now)) return;
+            if (ConsumeTeleportToken(now)) {
+                NoteAbsorbedSpawn(now, aliveNow);
+                return;
+            }
 
             // 2. Consume carryover SpawnQueue slots from the current wave if KillPhase ended via
             //    CheckWindow floor before all current-wave SI could spawn (e.g. inside an elevator).
+            //    A wave we merely assumed after an unexplained silence may have no leftovers at all: booking them
+            //    blindly swallowed the server's real wave, and every one after it for 4 minutes (2026-12-15
+            //    19-36-41.mp4, 1:45:49). There, a burst that fits a release goes on to the resync check below.
             if (carryoverQueueEstimate_ > 0) {
-                --carryoverQueueEstimate_;
-                return;
+                const double burstFirst =
+                    (absorbCount_ > 0 && (now - absorbLast_) <= 1.5) ? absorbFirst_
+                    : (midBurstCount_ > 0 && (now - midBurstLastTime_) <= 1.5) ? midBurstFirstTime_ : now;
+                if (!(carryoverDoubtful_ && LooksLikeRelease(burstFirst))) {
+                    --carryoverQueueEstimate_;
+                    NoteAbsorbedSpawn(now, aliveNow);
+                    return;
+                }
             }
 
             // 3. Only resync out of a rigid Countdown if a genuinely wave-sized non-teleport burst
@@ -1407,7 +1529,7 @@ private:
 
     void StepServerSecondTick(const WorldSnapshot& snap, double tickTime) {
         UpdateWaveBurstCompletion(tickTime);
-        UpdateAntiBait(snap, tickTime);
+        UpdateAntiBait(tickTime);
 
         if (IsEventPressureActive(tickTime)) {
             OnEventPressureStarted(tickTime);
@@ -1442,11 +1564,18 @@ private:
                 deadlineReachedAt_ = -1.0;
                 pressureObserved_ = false;
                 midBurstCount_ = 0;
+                ClearAbsorbedBurst();
+                marginalTrigger_ = early && waveElapsed < cfg_.CheckWindow() - kTimeEps &&
+                    CountAliveNormalSiAt(tickTime - kMarginalKillWindow) > cfg_.LowSiThreshold();
+                // Nothing spawned although the wave was really open (lift, sealed room): see SpawnsLookBlocked().
+                prevWaveBlocked_ = waveSpawnedCount_ == 0 && !waveStartedFromDeadlineFallback_ &&
+                    waveAliveBeforeStart_ < cfg_.siLimit;
                 // Mirror Anne's wave_control.inc: every StartWave() queues gCV.iSiLimit SI into
                 // gST.siQueueCount (regardless of aliveBefore), and each actual spawn decrements it.
                 // When KillPhase ends via CheckWindow floor (!early) before all siLimit spawns have
                 // drained, the remaining queue carries over into Countdown and must NOT trigger a
                 // false mid-Countdown resync when those SI pour out after slots or nav open up.
+                carryoverDoubtful_ = waveStartedFromDeadlineFallback_ && waveSpawnedCount_ == 0;
                 if (!early && cfg_.siLimit > 0 && waveQueueSpawnedCount_ < cfg_.siLimit) {
                     carryoverQueueEstimate_ = cfg_.siLimit - waveQueueSpawnedCount_;
                 } else {
@@ -1461,13 +1590,14 @@ private:
             pressureObserved_ = ShouldPrepareBreachWave();
 
             if (timerElapsed >= cfg_.spawnInterval - kTimeEps) {
-                if (deadlineReachedAt_ < 0.0) {
-                    deadlineReachedAt_ = tickTime;
-                    deadlineHoldPlausible_ = IsHoldFormation(tickTime) &&
-                        (tickTime - abLastProgressTime_) >= (kAntiBaitWindow - 3.0);
-                }
-                if (pressureObserved_ && ShouldHoldWave(tickTime)) {
-                    EnterAntiBaitHold();
+                // The server takes this decision once, on the deadline tick. Right after a lift ride (or a wave
+                // that could not spawn) our progress clock can be a tick off, so ask for one second of margin.
+                const bool firstLook = deadlineReachedAt_ < 0.0;
+                if (firstLook) deadlineReachedAt_ = tickTime;
+                const double confirm = kAntiBaitHoldConfirm + (SpawnsLookBlocked(tickTime) ? 1.0 : 0.0);
+                if (firstLook && pressureObserved_ && ShouldHoldWave(tickTime) && !AbsorbedBurstWasAWave(tickTime) &&
+                    (tickTime - abPressureSince_) >= confirm - kTimeEps) {
+                    EnterAntiBaitHold(tickTime, false);
                 }
                 // Otherwise wait for the actual server spawn burst to lock Wave N+1
                 // (or deadline grace fallback).
@@ -1542,13 +1672,14 @@ private:
         abState_ = AntiBaitState::Off;
         abStateSince_ = now;
         abLastProgressTime_ = now;
+        abLastMoveTime_ = now;
         abSpreadStallPressure_ = false;
         abSpreadSince_ = 0.0;
         if (phase_ == WavePhase::AntiBaitHold) {
-            const int curAlive = CountAliveNormalSi();
-            if (cfg_.siLimit > 0 && curAlive >= cfg_.siLimit) {
-                StartWaveOffGrid(now, 0, curAlive);
-            }
+            // WaveDecider::OnEventPressureStarted releases the wave at once. If its SI do not follow, the burst
+            // that finally arrives re-anchors the wave (same as after the deadline fallback).
+            StartWaveOffGrid(now, 0, CountAliveNormalSi());
+            waveStartedFromDeadlineFallback_ = true;
         }
     }
 
@@ -1562,6 +1693,8 @@ private:
         abBaselineMaxPct_ = -1;
         abStateSince_ = 0.0;
         abLastProgressTime_ = 0.0;
+        abLastMoveTime_ = 0.0;
+        abMoveCenter_[0] = abMoveCenter_[1] = abMoveCenter_[2] = 0.0f;
         abPressureSince_ = 0.0;
         abSpreadSince_ = 0.0;
         abBlockedSince_ = 0.0;
@@ -1573,7 +1706,6 @@ private:
         abPrevCenterValid_ = false;
         abPrevCenter_[0] = abPrevCenter_[1] = abPrevCenter_[2] = 0.0f;
         abPrevCenterTime_ = 0.0;
-        abElevatorMovingUntil_ = 0.0;
         abSlowElevTicks_ = 0;
     }
 
@@ -1582,6 +1714,50 @@ private:
         abState_ = cfg_.antiBaitEnabled ? AntiBaitState::Grace : AntiBaitState::Off;
         abStateSince_ = now;
         abLastProgressTime_ = now;
+        abLastMoveTime_ = now;
+        // AntiBait_StartFresh takes its baseline at the wave start itself, not on the first check tick after it.
+        const TeamSample* s = TeamAt(now);
+        if (s && std::fabs(now - s->t) <= 1.5) {
+            abActiveCount_ = s->active;
+            abVulnerableCount_ = s->vulnerable;
+            abTeamHolding_ = s->holding;
+            abAttackableSpread_ = s->spread;
+            abBaselineMaxPct_ = s->flowPct;
+            if (s->active > 0) SetProgressBaseline(*s, true);
+        }
+    }
+
+    void SetProgressBaseline(const TeamSample& s, bool alsoMove) {
+        for (int k = 0; k < 3; ++k) {
+            abBaselineCenter_[k] = s.center[k];
+            if (alsoMove) abMoveCenter_[k] = s.center[k];
+        }
+        abBaselineCenterValid_ = true;
+    }
+
+    // ---- What the team looked like during the last ~12s (check ticks are sometimes replayed after the fact) ----
+    void RecordTeamSample(const WorldSnapshot& snap) {
+        TeamSample s = MakeTeamSample(snap);
+        const bool first = teamHistoryCount_ == 0;
+        const int last = (teamHistoryHead_ + kTeamHistory - 1) % kTeamHistory;
+        if (!first && s.t < teamHistory_[last].t) teamHistoryCount_ = 0; // clock went back
+        if (teamHistoryCount_ == 0 || s.t - teamHistory_[last].t >= 0.1 - 1e-6) {
+            teamHistory_[teamHistoryHead_] = s;
+            teamHistoryHead_ = (teamHistoryHead_ + 1) % kTeamHistory;
+            teamHistoryCount_ = std::min(teamHistoryCount_ + 1, kTeamHistory);
+        }
+        teamNow_ = s;
+    }
+
+    const TeamSample* TeamAt(double t) const {
+        if (teamNow_.t < 0.0) return nullptr;
+        if (teamNow_.t <= t + 0.05) return &teamNow_;
+        const TeamSample* oldest = &teamNow_;
+        for (int i = 1; i <= teamHistoryCount_; ++i) {
+            oldest = &teamHistory_[(teamHistoryHead_ + kTeamHistory - i) % kTeamHistory];
+            if (oldest->t <= t + 0.05) return oldest;
+        }
+        return oldest;
     }
 
     void SetAntiBaitState(AntiBaitState next, double now) {
@@ -1649,39 +1825,7 @@ private:
         return std::sqrt(dx * dx + dy * dy + dz * dz);
     }
 
-    void UpdateAntiBait(const WorldSnapshot& snap, double now) {
-        if (IsEventPressureActive(now)) {
-            OnEventPressureStarted(now);
-            return;
-        }
-        if (abEventSuppressed_) {
-            StartAntiBaitFresh(now);
-        }
-        if (!cfg_.antiBaitEnabled) {
-            SetAntiBaitState(AntiBaitState::Off, now);
-            return;
-        }
-        if (IsAntiBaitEventBlocked(snap)) {
-            if (abState_ != AntiBaitState::Paused) {
-                abResumeState_ = (abState_ == AntiBaitState::Off) ? AntiBaitState::Grace : abState_;
-                abBlockedSince_ = now;
-                SetAntiBaitState(AntiBaitState::Paused, now);
-            }
-            return;
-        }
-        if (abState_ == AntiBaitState::Paused) {
-            const double pausedFor = (abBlockedSince_ > 0.0) ? std::max(0.0, now - abBlockedSince_) : 0.0;
-            abLastProgressTime_ += pausedFor;
-            abStateSince_ += pausedFor;
-            if (abPressureSince_ > 0.0) abPressureSince_ += pausedFor;
-            if (abSpreadSince_ > 0.0) abSpreadSince_ += pausedFor;
-            abBlockedSince_ = 0.0;
-            const AntiBaitState res = (abResumeState_ == AntiBaitState::Off || abResumeState_ == AntiBaitState::Paused)
-                ? AntiBaitState::Grace : abResumeState_;
-            SetAntiBaitState(res, now);
-        }
-
-        // Gather survivor formation metrics (mirrors AntiBait_GetProgressSnapshot)
+    TeamSample MakeTeamSample(const WorldSnapshot& snap) const {
         int activeCount = 0;
         int vulnerableCount = 0;
         float pos[kMaxSurvivors][3]{};
@@ -1707,13 +1851,13 @@ private:
             ++activeCount;
         }
 
-        abActiveCount_ = activeCount;
-        abVulnerableCount_ = vulnerableCount;
-        if (activeCount <= 0) {
-            abTeamHolding_ = false;
-            abAttackableSpread_ = true;
-            return;
-        }
+        TeamSample out;
+        out.t = snap.now;
+        out.blocked = IsAntiBaitEventBlocked(snap);
+        out.flowPct = snap.maxFlowPct;
+        out.active = activeCount;
+        out.vulnerable = vulnerableCount;
+        if (activeCount <= 0) return out;
 
         center[0] /= static_cast<float>(activeCount);
         center[1] /= static_cast<float>(activeCount);
@@ -1770,58 +1914,105 @@ private:
             (spreadDist <= kAntiBaitClusterDist || (spreadDist <= kAntiBaitTeamDist && avgNearestDist <= kAntiBaitPairDist));
         const bool attackableSpread = (activeCount < 2) || (groupCount > 1) || (isolatedCount > 0) || (spreadDist >= kAntiBaitTeamDist);
 
-        abTeamHolding_ = teamHolding;
-        abAttackableSpread_ = attackableSpread;
+        float zLo = pos[0][2], zHi = pos[0][2];
+        for (int i = 1; i < activeCount; ++i) {
+            zLo = std::min(zLo, pos[i][2]);
+            zHi = std::max(zHi, pos[i][2]);
+        }
+        out.holding = teamHolding;
+        out.spread = attackableSpread;
+        out.spreadDist = spreadDist;
+        out.zRange = zHi - zLo;
+        for (int k = 0; k < 3; ++k) out.center[k] = center[k];
+        return out;
+    }
 
-        // Detect moving elevators and slow vertical cargo lifts (e.g. c1m1_hotel, c1m4_atrium,
-        // c4m2_sugarmill_a, c4m3_sugarmill_b, c8m4_interior):
-        // - Fast elevators: clustered team (spread <= 320u) shifting vertically at >= 45 u/s.
-        // - Slow cargo lifts (c4m2/c4m3 ~25-35 u/s): clustered team (spread <= 320u) moving mostly
-        //   vertically (dzRate >= 20 u/s, dxyRate <= 60 u/s) for >= 2 consecutive ticks.
-        bool slowLiftTick = false;
+    void UpdateAntiBait(double now) {
+        const TeamSample* sample = TeamAt(now);
+        if (!sample) return;
+        const TeamSample& team = *sample;
+        if (IsEventPressureActive(now)) {
+            OnEventPressureStarted(now);
+            return;
+        }
+        if (abEventSuppressed_) {
+            StartAntiBaitFresh(now);
+        }
+        if (!cfg_.antiBaitEnabled) {
+            SetAntiBaitState(AntiBaitState::Off, now);
+            return;
+        }
+        if (team.blocked) {
+            if (abState_ != AntiBaitState::Paused) {
+                abResumeState_ = (abState_ == AntiBaitState::Off) ? AntiBaitState::Grace : abState_;
+                abBlockedSince_ = now;
+                SetAntiBaitState(AntiBaitState::Paused, now);
+            }
+            return;
+        }
+        if (abState_ == AntiBaitState::Paused) {
+            const double pausedFor = (abBlockedSince_ > 0.0) ? std::max(0.0, now - abBlockedSince_) : 0.0;
+            abLastProgressTime_ += pausedFor;
+            abLastMoveTime_ += pausedFor;
+            abStateSince_ += pausedFor;
+            if (abPressureSince_ > 0.0) abPressureSince_ += pausedFor;
+            if (abSpreadSince_ > 0.0) abSpreadSince_ += pausedFor;
+            abBlockedSince_ = 0.0;
+            const AntiBaitState res = (abResumeState_ == AntiBaitState::Off || abResumeState_ == AntiBaitState::Paused)
+                ? AntiBaitState::Grace : abResumeState_;
+            SetAntiBaitState(res, now);
+        }
+
+        abActiveCount_ = team.active;
+        abVulnerableCount_ = team.vulnerable;
+        abTeamHolding_ = team.holding;
+        abAttackableSpread_ = team.spread;
+        if (team.active <= 0) return;
+        const bool teamHolding = team.holding;
+        const bool attackableSpread = team.spread;
+        const float (&center)[3] = team.center;
+
+        // Detect a lift ride (c1m1, c1m4, c4m2/c4m3 ~28 u/s, c8m4): everyone on one platform, moving (almost) only
+        // vertically, for two ticks in a row. Stairs also change height quickly but carry the team sideways and
+        // spread it over the steps. A lift does not stop Anti-Bait (c1m4 was held during the ride); it only leaves
+        // SI without spawn spots, see SpawnsLookBlocked().
+        bool liftTick = false;
         if (abPrevCenterValid_) {
-            const double dtElev = now - abPrevCenterTime_;
-            if (dtElev >= 0.5 && dtElev <= 2.5 && activeCount >= 2 && spreadDist <= 320.0f) {
-                const float dzRate = std::fabs(center[2] - abPrevCenter_[2]) / static_cast<float>(dtElev);
-                const float dxyRate = std::hypot(center[0] - abPrevCenter_[0],
-                                                 center[1] - abPrevCenter_[1]) / static_cast<float>(dtElev);
-                if (dzRate >= 45.0f) {
-                    abElevatorMovingUntil_ = std::max(abElevatorMovingUntil_, now + 6.0);
-                } else if (dzRate >= 20.0f && dxyRate <= 60.0f) {
-                    slowLiftTick = true;
-                    ++abSlowElevTicks_;
-                    if (abSlowElevTicks_ >= 2) {
-                        abElevatorMovingUntil_ = std::max(abElevatorMovingUntil_, now + 6.0);
-                    }
-                }
+            const double dt = now - abPrevCenterTime_;
+            if (dt >= 0.5 && dt <= 2.5 && team.active >= 2 && team.spreadDist <= 320.0f && team.zRange <= 160.0f) {
+                const float dz = std::fabs(center[2] - abPrevCenter_[2]) / static_cast<float>(dt);
+                const float dxy = std::hypot(center[0] - abPrevCenter_[0], center[1] - abPrevCenter_[1]) /
+                                  static_cast<float>(dt);
+                liftTick = dz >= 20.0f && dxy <= std::min(60.0f, dz * 0.6f + 5.0f);
             }
         }
-        if (!slowLiftTick) {
-            abSlowElevTicks_ = 0;
-        }
-        abPrevCenter_[0] = center[0];
-        abPrevCenter_[1] = center[1];
-        abPrevCenter_[2] = center[2];
+        abSlowElevTicks_ = liftTick ? abSlowElevTicks_ + 1 : 0;
+        if (abSlowElevTicks_ >= 2) lastLiftMoveAt_ = now;
+        for (int k = 0; k < 3; ++k) abPrevCenter_[k] = center[k];
         abPrevCenterTime_ = now;
         abPrevCenterValid_ = true;
 
         if (!abBaselineCenterValid_) {
-            abBaselineCenter_[0] = center[0];
-            abBaselineCenter_[1] = center[1];
-            abBaselineCenter_[2] = center[2];
-            abBaselineCenterValid_ = true;
+            SetProgressBaseline(team, true);
             abLastProgressTime_ = now;
+            abLastMoveTime_ = now;
         }
-        if (abBaselineMaxPct_ < 0 && snap.maxFlowPct >= 0) {
-            abBaselineMaxPct_ = snap.maxFlowPct;
+        if (abBaselineMaxPct_ < 0 && team.flowPct >= 0) {
+            abBaselineMaxPct_ = team.flowPct;
         }
 
+        // Upstream wants the lower-median survivor's flow to grow by 4%. The client only knows the leader's (HUD1),
+        // so flow progress is a guess; the team's way from its baseline is not. Keep a second clock that only
+        // trusts the distance: it tells whether the server *could* be holding (see Update()).
+        if (Dist3D(center, abMoveCenter_) >= kAntiBaitProgressDist) {
+            for (int k = 0; k < 3; ++k) abMoveCenter_[k] = center[k];
+            abLastMoveTime_ = now;
+        }
         const float movedDist = Dist3D(center, abBaselineCenter_);
         const bool progressedByDist = movedDist >= kAntiBaitProgressDist;
-        // Client only knows team max flow (HUD1), not lower-median flow.
-        // Require teamHolding (so single runner doesn't spoof team progress) when using HUD1 flow delta.
-        const bool progressedByFlow = (snap.maxFlowPct >= 0 && abBaselineMaxPct_ >= 0 && teamHolding &&
-            (snap.maxFlowPct - abBaselineMaxPct_) >= kAntiBaitProgressPct);
+        // Require teamHolding (so a single runner doesn't spoof team progress) when using the HUD1 flow delta.
+        const bool progressedByFlow = (team.flowPct >= 0 && abBaselineMaxPct_ >= 0 && teamHolding &&
+            (team.flowPct - abBaselineMaxPct_) >= kAntiBaitProgressPct);
         const bool progressed = progressedByDist || progressedByFlow;
 
         if (abState_ == AntiBaitState::Pressure && abSpreadStallPressure_ && teamHolding) {
@@ -1830,10 +2021,8 @@ private:
         }
 
         if (progressed) {
-            abBaselineCenter_[0] = center[0];
-            abBaselineCenter_[1] = center[1];
-            abBaselineCenter_[2] = center[2];
-            if (snap.maxFlowPct >= 0) abBaselineMaxPct_ = snap.maxFlowPct;
+            SetProgressBaseline(team, false);
+            if (team.flowPct >= 0) abBaselineMaxPct_ = team.flowPct;
             abLastProgressTime_ = now;
             abSpreadStallPressure_ = false;
             abSpreadSince_ = 0.0;
@@ -1897,13 +2086,11 @@ private:
     // Clustered, unharmed team with nothing suppressing Anti-Bait: the server *could* be holding the wave.
     bool IsHoldFormation(double now) const {
         return cfg_.antiBaitEnabled && !IsEventPressureActive(now) && abState_ != AntiBaitState::Paused &&
-               !(abElevatorMovingUntil_ > 0.0 && now < abElevatorMovingUntil_) &&
                CountAliveTanks() == 0 && abActiveCount_ >= 2 && abVulnerableCount_ == 0 && abTeamHolding_;
     }
 
     bool ShouldHoldWave(double now) const {
         if (!cfg_.antiBaitEnabled) return false;
-        if (abElevatorMovingUntil_ > 0.0 && now < abElevatorMovingUntil_) return false;
         if (abState_ != AntiBaitState::Pressure || abSpreadStallPressure_) return false;
         if (abActiveCount_ < 2 || abVulnerableCount_ > 0) return false;
         if ((now - abLastProgressTime_) < kAntiBaitWindow - kTimeEps) return false;
@@ -1967,6 +2154,28 @@ private:
     bool pressureObserved_ = false;
     double holdReleaseSince_ = 0.0;
     double deadlineReachedAt_ = -1.0;
+    double holdDeadline_ = -1.0;       // Deadline at which the current hold began
+    bool holdInferred_ = false;        // Hold concluded from missing spawns instead of the Anti-Bait port
+    bool marginalTrigger_ = false;     // Countdown began on a kill right before our check tick
+    bool prevWaveBlocked_ = false;     // The previous wave got no SI out
+    bool carryoverDoubtful_ = false;   // Leftovers of a wave that may never have existed
+    double pressureStartedAt_ = -1.0;
+    double lastLiftMoveAt_ = -1.0;
+
+    int absorbCount_ = 0;              // Burst of mid-countdown spawns booked as teleports / leftovers
+    double absorbFirst_ = 0.0;
+    double absorbLast_ = 0.0;
+    int absorbAliveBefore_ = 0;
+    double absorbedAt_ = 0.0;          // ... once it was as big as a wave
+    double absorbedLast_ = 0.0;
+    int absorbedSpawns_ = 0;
+    int absorbedAliveBefore_ = 0;
+
+    static constexpr int kTeamHistory = 128; // 12.8s at 10 Hz
+    TeamSample teamHistory_[kTeamHistory]{};
+    TeamSample teamNow_{};
+    int teamHistoryHead_ = 0;
+    int teamHistoryCount_ = 0;
 
     double panicUntil_ = 0.0;
     bool finaleActive_ = false;
@@ -1993,6 +2202,8 @@ private:
     int abBaselineMaxPct_ = -1;
     double abStateSince_ = 0.0;
     double abLastProgressTime_ = 0.0;
+    double abLastMoveTime_ = 0.0;      // Same, counting only the distance from abMoveCenter_
+    float abMoveCenter_[3] = { 0.0f, 0.0f, 0.0f };
     double abPressureSince_ = 0.0;
     double abSpreadSince_ = 0.0;
     double abBlockedSince_ = 0.0;
@@ -2004,7 +2215,6 @@ private:
     bool abPrevCenterValid_ = false;
     float abPrevCenter_[3] = { 0.0f, 0.0f, 0.0f };
     double abPrevCenterTime_ = 0.0;
-    double abElevatorMovingUntil_ = 0.0;
     int abSlowElevTicks_ = 0;
 };
 
