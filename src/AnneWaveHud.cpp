@@ -30,7 +30,7 @@ public:
 
 namespace {
 
-constexpr const char* kPluginVersion = "1.7.0";
+constexpr const char* kPluginVersion = "1.8.0";
 
 std::wstring g_iniPath;
 std::wstring g_logPath;
