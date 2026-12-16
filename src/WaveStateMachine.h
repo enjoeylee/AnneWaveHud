@@ -46,9 +46,19 @@ static constexpr double kDeadlineDisplayGrace   = 0.15;
 // 2026-12-15 19-36-41.mp4 (303 releases): the first SI is on the client within 0.2s of the deadline 98% of the
 // time; the only later ones were waves stuck without a spawn spot in the c8m4 lift. So a missing first SI is the
 // best hint there is for an Anti-Bait hold, far better than any guess about the team's flow.
-static constexpr double kHoldInferDelay         = 0.50; // no SI this long after the deadline: hold, if the team could be held
+static constexpr double kHoldInferDelay         = 0.35; // no SI this long after the deadline: hold, if the team could be held
 static constexpr double kHoldDisplayDelay       = 0.20; // a predicted hold stays "0.0s" this long (12 of 21 were released at once)
-static constexpr double kMarginalKillWindow     = 0.05; // a kill this close before our check tick may have missed the server's
+static constexpr double kMarginalKillWindow     = 0.06; // a kill this close before our check tick may have missed the server's
+// 2026-12-15 + 12-16 videos, 448 low-SI triggers: of the kills seen within 0.02s AFTER our check tick the server
+// still counted 12 of 15, of those 0.02-0.04s after it none of 3. So look at a tick a little late; 0.010-0.015s gave
+// the fewest countdowns one second off when both videos were replayed (0.02s and more start others too early).
+static constexpr double kKillTickSlack          = 0.015;
+// inf_spawn_nav_band_timeout: without a spawn spot in range (lift, closed gate) every class searches this long before
+// it falls back to a Director spot, so the wave's first SI are 3.0s late and come as a trickle: at most one per
+// class, the next of a class 3s later. All 600 ordinary waves of those videos had 8 of 10 SI out within 0.32s.
+static constexpr double kNavBandTimeout         = 3.0;
+static constexpr double kFullBurstSpan          = 0.50; // 80% of a release is out by then, of a trickle never
+static constexpr double kStragglerGap           = 0.20; // longer than any pause inside a release
 static constexpr double kSpawnBlockedMemory     = 15.0; // a lift ride this recent explains a wave without spawns
 static constexpr double kLateNavMax             = 8.0;  // latest a blocked wave may still date from its deadline
 // Tolerance for integer-second threshold checks on the 1.0s check grid; prevents IEEE-754 1-ULP
@@ -190,8 +200,7 @@ public:
         expectedWaveBudget_ = 0;
         waveBurstDone_ = false;
         waveStartedFromDeadlineFallback_ = false;
-        waveAnchoredFromDelayedNav_ = false;
-        waveFirstSpawnTime_ = 0.0;
+        ClearStartDoubt();
         lastWaveSpawnTime_ = 0.0;
         waveAliveBeforeStart_ = 0;
         peakAliveInWave_ = 0;
@@ -202,10 +211,12 @@ public:
         holdDeadline_ = -1.0;
         holdInferred_ = false;
         marginalTrigger_ = false;
+        holdDoubted_ = false;
         prevWaveBlocked_ = false;
         carryoverDoubtful_ = false;
         pressureStartedAt_ = -1.0;
         lastLiftMoveAt_ = -1.0;
+        abTightSince_ = -1.0;
         ClearAbsorbedBurst();
         teamHistoryHead_ = 0;
         teamHistoryCount_ = 0;
@@ -729,7 +740,7 @@ public:
             nextCheckTick_ = checkGridOrigin_ + 1.0;
         }
         int guard = 0;
-        while (now >= nextCheckTick_ && guard++ < 60) {
+        while (now >= nextCheckTick_ + kKillTickSlack && guard++ < 60) {
             const double tickTime = nextCheckTick_;
             ++checkGridStep_;
             nextCheckTick_ = checkGridOrigin_ + static_cast<double>(checkGridStep_);
@@ -739,7 +750,17 @@ public:
         // Mark wave spawn burst completed at current `now` (after catching up earlier ticks so
         // spawns arriving strictly after an earlier tickTime can never retroactively arm it).
         UpdateWaveBurstCompletion(now);
-        MaybeReanchorDelayedNavBurst(now);
+
+        // In a lift the first SI are late for lack of a spawn spot, so their absence does not mean the hold goes on:
+        // trust our own copy of Anti-Bait (2026-12-16 19-54-49.mp4, 2:23:41: "hold" stayed 3.5s too long).
+        if (phase_ == WavePhase::AntiBaitHold && holdReleaseSince_ > 0.0 &&
+            (antiBaitBurstCount_ == 0 || now - antiBaitBurstLastTime_ > 1.5)) {
+            const double released = holdReleaseSince_ + kAntiBaitReleaseConfirm;
+            if (now - released >= kHoldInferDelay && SpawnsLookBlocked(released)) {
+                StartWave(released, 0, aliveNow);
+                DoubtWaveStart(true);
+            }
+        }
 
         // The countdown is over and no new wave has shown up yet. The server decided at the deadline: either it
         // opened the wave (its SI normally arrive within 0.2s) or Anti-Bait holds it.
@@ -769,7 +790,9 @@ public:
                 EnterAntiBaitHold(deadline, true);
             } else if (blocked && pastDeadline >= 1.5) {
                 // Spawns stay queued until the doors open; the wave itself is on time, so its CheckWindow is too.
+                const bool holdDoubted = holdDoubted_;
                 StartWave(deadline, 0, curAlive);
+                if (holdDoubted) DoubtWaveStart(false);
             } else if (pastDeadline >= 5.5) {
                 StartWave(deadline, 0, curAlive);
                 waveStartedFromDeadlineFallback_ = true;
@@ -840,7 +863,7 @@ public:
     int CarryoverQueueEstimate() const { return carryoverQueueEstimate_; }
     bool IsCheckTickDue(double now) const {
         if (phase_ == WavePhase::Idle || phase_ == WavePhase::Syncing) return false;
-        return nextCheckTick_ > 0.0 && now >= nextCheckTick_;
+        return nextCheckTick_ > 0.0 && now >= nextCheckTick_ + kKillTickSlack;
     }
 
 private:
@@ -880,7 +903,7 @@ private:
             const TrackedSlot& s = slots_[i];
             if (s.activeNormalSi && !s.isTank && !s.isGhost) {
                 if (s.spawnTime <= atTime + 0.015) ++n;
-            } else if (s.wasNormalSiAtDeath && s.lastDeathTime > atTime + 0.015 && s.spawnTime <= atTime + 0.015) {
+            } else if (s.wasNormalSiAtDeath && s.lastDeathTime > atTime + kKillTickSlack && s.spawnTime <= atTime + 0.015) {
                 ++n;
             }
         }
@@ -956,6 +979,11 @@ private:
     bool LooksLikeRelease(double firstSpawnTime) const {
         const double sincePressure = firstSpawnTime - pressureStartedAt_;
         return IsOnCheckTick(firstSpawnTime) || (pressureStartedAt_ >= 0.0 && sincePressure >= 0.0 && sincePressure <= 1.5);
+    }
+
+    // Same, for a grid that no second release has confirmed yet: anything goes.
+    bool CouldBeRelease(double firstSpawnTime) const {
+        return gridConfirmCount_ < 1 || LooksLikeRelease(firstSpawnTime);
     }
 
     // Mid-countdown spawns booked as teleports / leftovers of the previous wave. If they come as one wave-sized
@@ -1077,6 +1105,64 @@ private:
         antiBaitBurstAliveBefore_ = CountAliveNormalSi();
     }
 
+    // ---- Waves whose start had to be guessed because their SI did not come at once ----
+    static int FullBurstSize(int budget) { return std::max(4, (budget * 4 + 4) / 5); }
+    bool CanTellTrickle(int aliveBefore) const { return cfg_.siLimit - aliveBefore >= 4; }
+
+    void ClearStartDoubt() {
+        startDoubtful_ = false;
+        doubtOffTick_ = false;
+        lateBurstCount_ = 0;
+        lateBurstFirst_ = 0.0;
+        lateBurstLast_ = 0.0;
+        lateBurstAliveBefore_ = 0;
+    }
+
+    // `offTickToo`: a burst between two check ticks may also be the release (unknown event pressure).
+    void DoubtWaveStart(bool offTickToo, double burstFirst = 0.0, int burstCount = 0, int aliveBefore = 0, double burstLast = 0.0) {
+        startDoubtful_ = true;
+        doubtOffTick_ = offTickToo;
+        lateBurstFirst_ = burstFirst;
+        lateBurstCount_ = burstCount;
+        lateBurstAliveBefore_ = aliveBefore;
+        lateBurstLast_ = burstLast;
+    }
+
+    // The wave opened on the last check tick at least one band timeout before its first SI.
+    double LateWaveStart(double earliest, double firstSpawn) const {
+        double latest = firstSpawn - kNavBandTimeout + 0.03;
+        if (hasCheckGrid_ && nextCheckTick_ > 0.0) latest = nextCheckTick_ + std::floor(latest - nextCheckTick_);
+        return std::max(earliest, latest);
+    }
+
+    // One more SI of a wave with a guessed start. A whole wave at once means the server only released it now
+    // (a hold we missed or ended too early); a trickle leaves the guess alone. True when the wave was moved.
+    bool MoveWaveToFullBurst(double now, int aliveNow) {
+        if (!startDoubtful_ || cfg_.siLimit < 4) return false;
+        if (lateBurstCount_ == 0 || (now - lateBurstFirst_) > kFullBurstSpan ||
+            ((now - lateBurstLast_) > kStragglerGap && !LooksLikeRelease(lateBurstFirst_) && LooksLikeRelease(now))) {
+            lateBurstCount_ = 1;
+            lateBurstFirst_ = now;
+            lateBurstAliveBefore_ = std::max(0, aliveNow - 1);
+        } else {
+            ++lateBurstCount_;
+        }
+        lateBurstLast_ = now;
+        // The last few of a trickle fill the cap too, so measure against everything this wave had to send.
+        const int budget = std::max(expectedWaveBudget_, cfg_.siLimit - lateBurstAliveBefore_);
+        if (lateBurstCount_ < FullBurstSize(budget)) return false;
+        const double first = lateBurstFirst_;
+        if (!doubtOffTick_ && !LooksLikeRelease(first)) return false;
+        const int count = lateBurstCount_, before = lateBurstAliveBefore_;
+        if (waveIndex_ > 0) --waveIndex_;
+        if (IsEventPressureActive(first) || IsBetweenCheckTicks(first)) {
+            StartWaveOffGrid(first - kDefaultWaveSpawnLead, count, before, now);
+        } else {
+            StartWave(AnchorToServerCheckGrid(first, true), count, before, now);
+        }
+        return true;
+    }
+
     void StartWave(double startTime, bool fromSpawn) {
         const int aliveNow = CountAliveNormalSi();
         const int aliveBefore = fromSpawn ? std::max(0, aliveNow - 1) : aliveNow;
@@ -1104,8 +1190,7 @@ private:
         lastWaveSpawnTime_ = (initialSpawnedCount > 0) ? ((lastSpawnTime >= 0.0) ? lastSpawnTime : startTime) : 0.0;
         waveBurstDone_ = false;
         waveStartedFromDeadlineFallback_ = false;
-        waveAnchoredFromDelayedNav_ = false;
-        waveFirstSpawnTime_ = 0.0;
+        ClearStartDoubt();
         peakAliveInWave_ = aliveNow;
         carryoverQueueEstimate_ = 0;
         pressureObserved_ = false;
@@ -1115,6 +1200,7 @@ private:
         holdDeadline_ = -1.0;
         holdInferred_ = false;
         marginalTrigger_ = false;
+        holdDoubted_ = false;
         ClearAbsorbedBurst();
         idleBurstCount_ = 0;
         midBurstCount_ = 0;
@@ -1130,33 +1216,6 @@ private:
             OnEventPressureStarted(startTime);
         } else {
             StartAntiBaitFresh(startTime);
-        }
-    }
-
-    // Distinguish genuine 3.0s inf_spawn_nav_band_timeout Director trickles (slow/partial spawns
-    // that should keep `deadline` as waveStartTime_) from instant full-cap wave releases (e.g. a
-    // server Anti-Bait release after Boomer bile buffer or an early Countdown wave) that arrive
-    // 0.85-4.5s past predicted deadline and fill the entire budget/cap within <= 0.90s.
-    void MaybeReanchorDelayedNavBurst(double now) {
-        if (!waveAnchoredFromDelayedNav_ || phase_ != WavePhase::KillPhase) return;
-        if ((now - waveFirstSpawnTime_) > 0.90) {
-            waveAnchoredFromDelayedNav_ = false;
-            return;
-        }
-        const int aliveNow = CountAliveNormalSi();
-        if (cfg_.siLimit >= 4 && waveSpawnedCount_ >= 4 &&
-            (waveSpawnedCount_ >= expectedWaveBudget_ || aliveNow >= cfg_.siLimit)) {
-            const double reanchored = AnchorToServerCheckGrid(waveFirstSpawnTime_, true);
-            waveStartTime_ = reanchored;
-            checkGridOrigin_ = reanchored;
-            checkGridStep_ = 1;
-            nextCheckTick_ = reanchored + 1.0;
-            waveAnchoredFromDelayedNav_ = false;
-            if (IsEventPressureActive(reanchored)) {
-                OnEventPressureStarted(reanchored);
-            } else {
-                StartAntiBaitFresh(reanchored);
-            }
         }
     }
 
@@ -1208,6 +1267,15 @@ private:
                 // A hold ends on a check tick. This burst does not, and SI had nowhere to spawn: the wave opened on
                 // the deadline and only its first SI are late, so its CheckWindow still counts from the deadline.
                 StartWave(deadline, antiBaitBurstCount_, antiBaitBurstAliveBefore_, now);
+            } else if (deadline >= 0.0 && sinceDeadline > kNavBandTimeout - 0.2 && !IsEventPressureActive(now) &&
+                       CanTellTrickle(antiBaitBurstAliveBefore_)) {
+                // Either the hold ends right here and the whole wave follows within half a second, or it ended (or
+                // never began) 3s ago and these are the first SI without a spot. Assume the latter until the rest shows
+                // up: the hold text is gone either way, only the CheckWindow differs (2026-12-16, 1:08:18, 2.9s late).
+                const double first = antiBaitBurstFirstTime_;
+                const int count = antiBaitBurstCount_, before = antiBaitBurstAliveBefore_;
+                StartWave(LateWaveStart(deadline, first), count, before, now);
+                DoubtWaveStart(true, first, count, before, now);
             } else if (IsEventPressureActive(now) || IsBetweenCheckTicks(antiBaitBurstFirstTime_)) {
                 // Event pressure releases a hold instantly, between two check ticks.
                 StartWaveOffGrid(antiBaitBurstFirstTime_ - kDefaultWaveSpawnLead, antiBaitBurstCount_,
@@ -1224,21 +1292,33 @@ private:
     // Wave N+1 released at (or near) the predicted Countdown deadline; firstSpawnTime is its first SI.
     void ReleaseFromCountdown(double deadline, double firstSpawnTime, int spawnedCount, int aliveBefore,
                               double now, bool spawnMayBeStraggler) {
+        double residual = firstSpawnTime - kDefaultWaveSpawnLead - deadline;
         // The kill that started this countdown fell right before our check tick and the server only saw it on its
-        // next one: the whole countdown was one tick early.
-        if (marginalTrigger_ && std::fabs(firstSpawnTime - kDefaultWaveSpawnLead - deadline - 1.0) <= 0.25) deadline += 1.0;
-        const double residual = firstSpawnTime - kDefaultWaveSpawnLead - deadline;
+        // next one: the whole countdown was one tick early. With late SI the band timeout tells the two ticks apart;
+        // failing that, trust our tick only once another release has confirmed the grid.
+        if (marginalTrigger_) {
+            const bool fitsThis = std::fabs(residual - kNavBandTimeout) <= 0.17;
+            const bool fitsNext = std::fabs(residual - 1.0 - kNavBandTimeout) <= 0.17;
+            if (std::fabs(residual - 1.0) <= 0.25 ||
+                (residual > 1.25 && !fitsThis && (fitsNext || gridConfirmCount_ == 0))) {
+                deadline += 1.0;
+                residual -= 1.0;
+            }
+        }
         double start = deadline;
-        bool delayedNav = false;
+        bool doubtful = false;
         if (residual > 0.80) {
-            if (residual <= 4.5) {
-                // WaveDecider already called StartWave() at `deadline`; its first SI is late because no Nav spot
-                // qualified (inf_spawn_nav_band_timeout = 3.0s). Keep `deadline` so CheckWindow stays aligned.
-                // A whole number of seconds also fits a release we predicted some ticks too early, so let
-                // MaybeReanchorDelayedNavBurst move the start if an instant full-cap wave arrives.
-                delayedNav = std::fabs(residual - std::round(residual)) <= 0.15;
-            } else {
+            // WaveDecider already called StartWave() at `deadline`; its first SI is late because no Nav spot qualified
+            // (inf_spawn_nav_band_timeout = 3.0s, c5m5 gate 4.5s). Keep `deadline` so CheckWindow stays aligned.
+            // A whole number of seconds also fits a release we predicted some ticks too early: let a full burst move
+            // the start, except for a small wave whose SI can all be first of their class.
+            const bool wholeTicks = std::fabs(residual - std::round(residual)) <= 0.15;
+            const bool smallTimeout = cfg_.siLimit - aliveBefore <= 6 && !deadlineHoldPlausible_ &&
+                                      std::fabs(residual - kNavBandTimeout) <= 0.17;
+            if (residual > 4.5 && !CanTellTrickle(aliveBefore)) {
                 start = firstSpawnTime - kDefaultWaveSpawnLead; // genuine multi-second desync
+            } else {
+                doubtful = (wholeTicks && !smallTimeout) || residual > 4.5;
             }
         } else if (!spawnMayBeStraggler) {
             if (residual < -0.5) {
@@ -1263,10 +1343,7 @@ private:
             }
         }
         StartWave(std::max(0.0, start), spawnedCount, aliveBefore, now);
-        if (delayedNav) {
-            waveAnchoredFromDelayedNav_ = true;
-            waveFirstSpawnTime_ = firstSpawnTime;
-        }
+        if (doubtful) DoubtWaveStart(true, firstSpawnTime, spawnedCount, aliveBefore, now);
     }
 
     void HandleNormalSiSpawn(double now) {
@@ -1343,9 +1420,13 @@ private:
             if (waveStartedFromDeadlineFallback_ && waveSpawnedCount_ == 0) {
                 if (ConsumeTeleportToken(now)) return;
                 if ((now - waveStartTime_) >= 1.5) {
-                    const double anchoredStart = AnchorToServerCheckGrid(now, true);
+                    const int before = std::max(0, aliveNow - 1);
+                    const bool trickle = CanTellTrickle(before) && (now - waveStartTime_) > kNavBandTimeout - 0.2;
+                    const double start = !trickle ? AnchorToServerCheckGrid(now, true)
+                        : (now - waveStartTime_) <= kLateNavMax ? waveStartTime_ : LateWaveStart(waveStartTime_, now);
                     if (waveIndex_ > 0) --waveIndex_;
-                    StartWave(anchoredStart, 1, std::max(0, aliveNow - 1), now);
+                    StartWave(start, 1, before, now);
+                    if (trickle) DoubtWaveStart(true, now, 1, before, now);
                     return;
                 }
                 waveStartedFromDeadlineFallback_ = false;
@@ -1353,8 +1434,10 @@ private:
             // Still receiving the wave's initial spawn burst?
             // Also accept staggered Director-fallback spawns arriving within 3.5s of the previous
             // burst spawn (up to CheckWindow) after a 3.0s inf_spawn_nav_band_timeout delay.
+            if (MoveWaveToFullBurst(now, aliveNow)) return;
             const bool inBurstWindow =
                 ((now - waveStartTime_) <= 3.5) ||
+                (waveSpawnedCount_ == 0 && (now - waveStartTime_) <= cfg_.CheckWindow()) ||
                 (lastWaveSpawnTime_ > 0.0 && (now - lastWaveSpawnTime_) <= 3.5 &&
                  (now - waveStartTime_) <= cfg_.CheckWindow());
             if (!waveBurstDone_ && inBurstWindow && waveSpawnedCount_ < expectedWaveBudget_) {
@@ -1363,7 +1446,6 @@ private:
                     ++waveQueueSpawnedCount_;
                 }
                 lastWaveSpawnTime_ = now;
-                MaybeReanchorDelayedNavBurst(now);
                 return;
             }
             // Otherwise consume any pending teleport token; non-teleport spawns during KillPhase
@@ -1459,7 +1541,10 @@ private:
             // 3. Only resync out of a rigid Countdown if a genuinely wave-sized non-teleport burst
             //    causes a real net increase in alive specials (protects against simultaneous
             //    teleport swaps like 2 Jockeys 2/10 -> 2/10 while still resyncing real missed waves).
-            if (midBurstCount_ == 0 || (now - midBurstLastTime_) > 1.5) {
+            //    A wave opens on a check tick and is out within half a second. Respawns of teleported SI are neither:
+            //    5 of them in 1.1s broke off the countdown at 2:59:00 of 2026-12-16 19-54-49.mp4.
+            if (midBurstCount_ == 0 || (now - midBurstLastTime_) > 1.5 ||
+                ((now - midBurstLastTime_) > kStragglerGap && !CouldBeRelease(midBurstFirstTime_) && CouldBeRelease(now))) {
                 midBurstCount_ = 1;
                 midBurstFirstTime_ = now;
                 midBurstAliveBefore_ = std::max(0, aliveNow - 1);
@@ -1495,7 +1580,11 @@ private:
                 (cfg_.siLimit > 0 && aliveNow >= cfg_.siLimit);
             const bool allowSingleResync = (cfg_.siLimit > 1) || ((now - timerStartTime_) >= 2.0);
 
-            if (allowSingleResync && midBurstCount_ >= resyncNeed && netAliveGrew) {
+            const bool wholeWave = cfg_.siLimit >= 4 && midBurstCount_ >= FullBurstSize(expectedFresh);
+            const bool likeARelease = (now - midBurstFirstTime_) <= 0.9 &&
+                                      (wholeWave || CouldBeRelease(midBurstFirstTime_));
+
+            if (allowSingleResync && midBurstCount_ >= resyncNeed && netAliveGrew && likeARelease) {
                 const double anchoredStart = AnchorToServerCheckGrid(midBurstFirstTime_, true);
                 StartWave(anchoredStart, midBurstCount_, midBurstAliveBefore_, now);
             }
@@ -1596,8 +1685,11 @@ private:
                 if (firstLook) deadlineReachedAt_ = tickTime;
                 const double confirm = kAntiBaitHoldConfirm + (SpawnsLookBlocked(tickTime) ? 1.0 : 0.0);
                 if (firstLook && pressureObserved_ && ShouldHoldWave(tickTime) && !AbsorbedBurstWasAWave(tickTime) &&
+                    !(SpawnsLookBlocked(tickTime) && FollowersMayTrail(tickTime)) &&
                     (tickTime - abPressureSince_) >= confirm - kTimeEps) {
                     EnterAntiBaitHold(tickTime, false);
+                } else if (firstLook) {
+                    holdDoubted_ = ShouldHoldWave(tickTime); // a hold was possible, the lift made us decide against it
                 }
                 // Otherwise wait for the actual server spawn burst to lock Wave N+1
                 // (or deadline grace fallback).
@@ -1707,6 +1799,7 @@ private:
         abPrevCenter_[0] = abPrevCenter_[1] = abPrevCenter_[2] = 0.0f;
         abPrevCenterTime_ = 0.0;
         abSlowElevTicks_ = 0;
+        abFlowProgressAt_ = -1.0;
     }
 
     void StartAntiBaitFresh(double now) {
@@ -1986,6 +2079,11 @@ private:
                 liftTick = dz >= 20.0f && dxy <= std::min(60.0f, dz * 0.6f + 5.0f);
             }
         }
+        if (team.active >= 2 && team.spreadDist <= 320.0f) {
+            if (abTightSince_ < 0.0) abTightSince_ = now;
+        } else {
+            abTightSince_ = -1.0;
+        }
         abSlowElevTicks_ = liftTick ? abSlowElevTicks_ + 1 : 0;
         if (abSlowElevTicks_ >= 2) lastLiftMoveAt_ = now;
         for (int k = 0; k < 3; ++k) abPrevCenter_[k] = center[k];
@@ -2024,6 +2122,7 @@ private:
             SetProgressBaseline(team, false);
             if (team.flowPct >= 0) abBaselineMaxPct_ = team.flowPct;
             abLastProgressTime_ = now;
+            if (!progressedByDist) abFlowProgressAt_ = now;
             abSpreadStallPressure_ = false;
             abSpreadSince_ = 0.0;
             if (abState_ == AntiBaitState::Pressure) {
@@ -2089,6 +2188,15 @@ private:
                CountAliveTanks() == 0 && abActiveCount_ >= 2 && abVulnerableCount_ == 0 && abTeamHolding_;
     }
 
+    // The leader's flow grew during this wave, but the others joined it in the lift later. The server waits for the
+    // lower-median survivor, so its stall clock started somewhere in between: too late for a hold if the team has not
+    // been together for 14s (2026-12-16, 1:08:18). A leader who was already up there at the wave start does not count.
+    bool FollowersMayTrail(double now) const {
+        return abFlowProgressAt_ >= 0.0 &&
+               (abTightSince_ < 0.0 || (abTightSince_ > abFlowProgressAt_ &&
+                                        (now - abTightSince_) < kAntiBaitWindow + kAntiBaitHoldConfirm - kTimeEps));
+    }
+
     bool ShouldHoldWave(double now) const {
         if (!cfg_.antiBaitEnabled) return false;
         if (abState_ != AntiBaitState::Pressure || abSpreadStallPressure_) return false;
@@ -2127,8 +2235,12 @@ private:
     bool deadlineHoldPlausible_ = false;
     bool waveBurstDone_ = false;
     bool waveStartedFromDeadlineFallback_ = false;
-    bool waveAnchoredFromDelayedNav_ = false;
-    double waveFirstSpawnTime_ = 0.0;
+    bool startDoubtful_ = false;       // The start of this wave is a guess; a full burst moves it
+    bool doubtOffTick_ = false;
+    int lateBurstCount_ = 0;
+    double lateBurstFirst_ = 0.0;
+    double lateBurstLast_ = 0.0;
+    int lateBurstAliveBefore_ = 0;
     double lastWaveSpawnTime_ = 0.0;
 
     int idleBurstCount_ = 0;
@@ -2157,6 +2269,7 @@ private:
     double holdDeadline_ = -1.0;       // Deadline at which the current hold began
     bool holdInferred_ = false;        // Hold concluded from missing spawns instead of the Anti-Bait port
     bool marginalTrigger_ = false;     // Countdown began on a kill right before our check tick
+    bool holdDoubted_ = false;         // Anti-Bait port said "hold" at the deadline, but SI had nowhere to spawn
     bool prevWaveBlocked_ = false;     // The previous wave got no SI out
     bool carryoverDoubtful_ = false;   // Leftovers of a wave that may never have existed
     double pressureStartedAt_ = -1.0;
@@ -2216,6 +2329,8 @@ private:
     float abPrevCenter_[3] = { 0.0f, 0.0f, 0.0f };
     double abPrevCenterTime_ = 0.0;
     int abSlowElevTicks_ = 0;
+    double abFlowProgressAt_ = -1.0;   // Last progress this wave seen only in the leader's flow
+    double abTightSince_ = -1.0;       // Everyone within a lift's size since then
 };
 
 } // namespace anne_wave
