@@ -844,7 +844,7 @@ private:
                 if (inferred != 0) obs[i].zombieClass = inferred;
                 else if (pinfo.fakePlayer && IsKnownSurvivorBotName(pinfo.name)) obs[i].team = 2;
             }
-            if (res) {
+            if (res && !IsStaleResourceRow(infoOk, pinfo.fakePlayer, resourceFields_.connected[i] >= 0, resConn)) {
                 const int rTeam = ReadInt(res, resourceFields_.team[i], 0);
                 if (rTeam != 0) obs[i].team = rTeam;
                 // Read DT_TerrorPlayerResource::m_bAlive for OTHER slots too so deaths that occurred
@@ -1008,7 +1008,7 @@ private:
                 else if (pinfo.fakePlayer && IsKnownSurvivorBotName(pinfo.name)) obs[i].team = 2;
             }
 
-            if (res) {
+            if (res && !IsStaleResourceRow(infoOk, pinfo.fakePlayer, resourceFields_.connected[i] >= 0, resConn)) {
                 const int rTeam = ReadInt(res, resourceFields_.team[i], 0);
                 if (rTeam != 0) obs[i].team = rTeam;
 

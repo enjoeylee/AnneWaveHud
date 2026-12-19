@@ -134,6 +134,13 @@ struct SurvivorState {
     float pos[3] = { 0.0f, 0.0f, 0.0f };
 };
 
+// A joining player gets its slot (and userinfo) 10-20s before its entity exists. Until then the server does not write
+// that row of CTerrorPlayerResource: m_bConnected is 0 and m_iTeam / m_bAlive still describe the SI that had the slot
+// before (one SI too many until the player was in the game).
+inline bool IsStaleResourceRow(bool infoOk, bool fakePlayer, bool hasConnectedField, bool resourceConnected) {
+    return infoOk && !fakePlayer && hasConnectedField && !resourceConnected;
+}
+
 // Per-slot client observation gathered from GetPlayerInfo + DT_TerrorPlayerResource + C_TerrorPlayer.
 struct SlotObservation {
     bool connected = false;
@@ -777,7 +784,7 @@ public:
             const double pastDeadline = now - deadline - (marginalTrigger_ ? 1.0 : 0.0);
             const bool blocked = SpawnsLookBlocked(now);
             const bool eligible = !blocked && !IsAntiBaitEventBlocked(snap) && snap.aliveTanks == 0 && IsHoldFormation(now);
-            const double stalled = now - std::min(abLastProgressTime_, abLastMoveTime_);
+            const double stalled = now - std::min(std::min(abLastProgressTime_, abLastMoveTime_), LastLastingProgress());
             deadlineHoldPlausible_ = eligible && stalled - (now - deadline) >= kAntiBaitWindow + kAntiBaitHoldConfirm - 0.15;
             if (cfg_.siLimit > 0 && curAlive >= cfg_.siLimit && !ShouldHoldWave(now)) {
                 StartWave(deadline, 0, curAlive);
@@ -1241,6 +1248,10 @@ private:
             // Release confirm buffer has already elapsed; 2 non-teleport spawns confirm wave start.
             need = 2;
         } else if (expectedBudget == 2) {
+            need = 2;
+        } else if (antiBaitBurstAliveBefore_ == 0) {
+            // Nobody was left to be teleported, and a held server spawns nothing by itself: two SI are the wave, also
+            // when they come as a trickle (c1m1 lift: 3 SI after 3.0s, "hold" for 7.9s).
             need = 2;
         } else {
             // Still holding or inside the 2.0s release buffer (e.g. just got Boomer-biled):
@@ -1800,6 +1811,8 @@ private:
         abPrevCenterTime_ = 0.0;
         abSlowElevTicks_ = 0;
         abFlowProgressAt_ = -1.0;
+        abDashPct_ = -1;
+        abDashPrevProgress_ = 0.0;
     }
 
     void StartAntiBaitFresh(double now) {
@@ -2119,6 +2132,8 @@ private:
         }
 
         if (progressed) {
+            abDashPct_ = progressedByDist ? -1 : abBaselineMaxPct_;
+            abDashPrevProgress_ = abLastProgressTime_;
             SetProgressBaseline(team, false);
             if (team.flowPct >= 0) abBaselineMaxPct_ = team.flowPct;
             abLastProgressTime_ = now;
@@ -2195,6 +2210,14 @@ private:
         return abFlowProgressAt_ >= 0.0 &&
                (abTightSince_ < 0.0 || (abTightSince_ > abFlowProgressAt_ &&
                                         (now - abTightSince_) < kAntiBaitWindow + kAntiBaitHoldConfirm - kTimeEps));
+    }
+
+    // The leader dashed 4% ahead and came back to the others: their median never got there, so the server's stall clock
+    // still runs from the progress before that (c11m2: hold missed for 4s).
+    double LastLastingProgress() const {
+        const bool cameBack = abDashPct_ >= 0 && teamNow_.flowPct >= 0 &&
+                              teamNow_.flowPct - abDashPct_ < kAntiBaitProgressPct;
+        return cameBack ? abDashPrevProgress_ : abLastProgressTime_;
     }
 
     bool ShouldHoldWave(double now) const {
@@ -2331,6 +2354,8 @@ private:
     int abSlowElevTicks_ = 0;
     double abFlowProgressAt_ = -1.0;   // Last progress this wave seen only in the leader's flow
     double abTightSince_ = -1.0;       // Everyone within a lift's size since then
+    int abDashPct_ = -1;               // Leader's flow before the last progress seen only there (-1: none)
+    double abDashPrevProgress_ = 0.0;  // ... and the progress before that one
 };
 
 } // namespace anne_wave
