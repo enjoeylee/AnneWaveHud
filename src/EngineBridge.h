@@ -622,6 +622,8 @@ private:
             "player_left_start_area", "player_left_safe_area",
             "player_spawn", "player_death", "tank_spawn",
             "player_now_it", "player_no_longer_it",
+            "lunge_pounce", "tongue_grab", "charger_charge_start", "jockey_ride",
+            "player_incapacitated", "player_ledge_grab", "player_hurt",
             "create_panic_event", "panic_event_finished", "triggered_car_alarm",
             "finale_start", "finale_radio_start", "gauntlet_finale_start"
         };
@@ -710,6 +712,25 @@ private:
             if (slot > 0 && slot < kMaxClientSlots) {
                 machine_.OnPlayerNoLongerBiled(slot);
                 DebugLog("EVENT player_no_longer_it uid=%d slot=%d t=%.2f", uid, slot, now);
+            }
+        } else if (std::strcmp(name, "lunge_pounce") == 0 ||
+                   std::strcmp(name, "tongue_grab") == 0 ||
+                   std::strcmp(name, "charger_charge_start") == 0 ||
+                   std::strcmp(name, "jockey_ride") == 0 ||
+                   std::strcmp(name, "player_incapacitated") == 0 ||
+                   std::strcmp(name, "player_ledge_grab") == 0) {
+            machine_.OnLureEngaged(now);
+            DebugLog("EVENT %s t=%.2f", name, now);
+        } else if (std::strcmp(name, "player_hurt") == 0) {
+            const int dmg = V<int (__thiscall*)(void*, const char*, int)>(event, 6)(event, "dmg_health", 0);
+            if (dmg > 0) {
+                const int uid = V<int (__thiscall*)(void*, const char*, int)>(event, 6)(event, "userid", 0);
+                const int att = V<int (__thiscall*)(void*, const char*, int)>(event, 6)(event, "attacker", 0);
+                const int vSlot = (uid > 0 && engine_) ? V<int (__thiscall*)(void*, int)>(engine_, 9)(engine_, uid) : 0;
+                const int aSlot = (att > 0 && engine_) ? V<int (__thiscall*)(void*, int)>(engine_, 9)(engine_, att) : 0;
+                if (vSlot > 0 && vSlot < kMaxClientSlots) {
+                    machine_.OnPlayerHurt(vSlot, aSlot, dmg, now);
+                }
             }
         } else if (std::strcmp(name, "player_death") == 0) {
             const bool aborted = V<bool (__thiscall*)(void*, const char*, bool)>(event, 5)(event, "abort", false);
@@ -820,7 +841,7 @@ private:
             if (!isTank && !isGhost) {
                 QuickReconcileBeforeSpawn(slot, uid, now);
             }
-            machine_.OnPlayerSpawn(slot, uid, true, isTank, isGhost, now);
+            machine_.OnPlayerSpawn(slot, uid, true, isTank, isGhost, now, zc);
             DebugLog("EVENT player_spawn SI slot=%d uid=%d zc=%d tank=%d ghost=%d t=%.2f alive=%d",
                      slot, uid, zc, isTank ? 1 : 0, isGhost ? 1 : 0, now, machine_.CountAliveNormalSi());
         }
@@ -965,6 +986,7 @@ private:
             wcfg.isAnne = true;
             wcfg.usesDirectorSpawn = parsed.usesDirectorSpawn;
             wcfg.antiBaitEnabled = parsed.antiBaitDefault;
+            wcfg.isAllCharger = (parsed.mode == AnneModeKind::AllCharger);
             if (parsed.hasTiming) {
                 wcfg.siLimit = parsed.siLimit;
                 wcfg.spawnInterval = static_cast<double>(parsed.spawnInterval);

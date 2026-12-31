@@ -7,10 +7,13 @@
 
 namespace anne_wave {
 
-// Exact Anne infected_control constants (from upstream 2026-11 config.inc / wave_decider.inc / anti_baiter.inc).
+// Exact Anne infected_control constants (supports both 2026-12 and 2027-01 upstream).
+// 2027-01 converged dynamic AI difficulty to 4 active HUD tiers: 普通(2)=14s, 困难(3)=10s, 专家(4)=8s, 音理(6)=6s.
+// Legacy/archive tiers 简单(1)=16s and 极限(5)=6s only appear on 26-07/26-08/2026-12 servers, so keeping
+// indices 1 & 5 at their 6-tier values matches BOTH 2027-01 and archived 6-tier servers simultaneously.
 static constexpr int kMaxClientSlots = 33; // 1..32
 static constexpr int kMaxSurvivors = 16;
-static constexpr double kAiWaveCheckTime[7]   = { 0.0, 16.0, 12.0, 10.0, 8.0, 6.0, 6.0 };
+static constexpr double kAiWaveCheckTime[7]   = { 0.0, 16.0, 14.0, 10.0, 8.0, 6.0, 6.0 };
 static constexpr double kAiWaveLowSiRatio[7]  = { 0.0, 0.12, 0.20, 0.27, 0.34, 0.50, 0.50 };
 
 static constexpr double kAntiBaitGrace          = 8.0;
@@ -22,6 +25,7 @@ static constexpr double kAntiBaitArmBefore      = 4.0;
 static constexpr double kAntiBaitHoldConfirm    = 2.0;
 static constexpr double kAntiBaitReleaseConfirm = 2.0;
 static constexpr double kAntiBaitSpreadConfirm  = 3.0;
+static constexpr double kAntiBaitLureTimeout    = 8.0;  // 2027-01 inf_antibait_lure_timeout default
 static constexpr float  kAntiBaitClusterDist    = 800.0f;
 static constexpr float  kAntiBaitTeamDist       = 1500.0f;
 static constexpr float  kAntiBaitPairDist       = 800.0f;
@@ -99,6 +103,7 @@ struct ServerWaveConfig {
     bool isAnne = true;
     bool usesDirectorSpawn = false;
     bool antiBaitEnabled = true;
+    bool isAllCharger = false;
     int siLimit = 6;
     double spawnInterval = 16.0;
     int aiLevel = 3; // 1..6
@@ -224,6 +229,7 @@ public:
         pressureStartedAt_ = -1.0;
         lastLiftMoveAt_ = -1.0;
         abTightSince_ = -1.0;
+        ClearLureState();
         ClearAbsorbedBurst();
         teamHistoryHead_ = 0;
         teamHistoryCount_ = 0;
@@ -377,7 +383,7 @@ public:
     }
 
     // Called from IGameEventListener2 ("player_spawn").
-    void OnPlayerSpawn(int slot, int userId, bool isInfected, bool isTank, bool isGhost, double now) {
+    void OnPlayerSpawn(int slot, int userId, bool isInfected, bool isTank, bool isGhost, double now, int zombieClass = 0) {
         if (slot <= 0 || slot >= kMaxClientSlots) return;
         ConsumeUnresolvedSpawnByUid(userId);
         TrackedSlot& s = slots_[slot];
@@ -385,12 +391,16 @@ public:
             s.activeNormalSi = false;
             s.isTank = false;
             s.isGhost = false;
+            s.isLureProbe = false;
+            s.zombieClass = 0;
             return;
         }
         if (isTank) {
             s.activeNormalSi = false;
             s.isTank = true;
             s.isGhost = isGhost;
+            s.isLureProbe = false;
+            s.zombieClass = 8;
             s.userId = userId;
             s.spawnTime = now;
             return;
@@ -399,16 +409,21 @@ public:
             s.activeNormalSi = false;
             s.isTank = false;
             s.isGhost = true;
+            s.isLureProbe = false;
+            s.zombieClass = zombieClass;
             s.userId = userId;
             return;
         }
         // Duplicate guard for identical live slot/userid firing twice in <0.35s
         if (s.activeNormalSi && s.userId == userId && (now - s.spawnTime) < 0.35) {
+            if (zombieClass >= 1 && zombieClass <= 6) s.zombieClass = zombieClass;
             return;
         }
         s.activeNormalSi = true;
         s.isTank = false;
         s.isGhost = false;
+        s.isLureProbe = false;
+        s.zombieClass = zombieClass;
         s.wasNormalSiAtDeath = false;
         s.deathFromEvent = false;
         s.seenResourceAlive = false;
@@ -416,7 +431,32 @@ public:
         s.seenResourceConnected = false;
         s.userId = userId;
         s.spawnTime = now;
-        HandleNormalSiSpawn(now);
+        HandleNormalSiSpawn(now, slot, zombieClass);
+    }
+
+    // Called from IGameEventListener2 ("lunge_pounce", "tongue_grab", "charger_charge_start",
+    // "jockey_ride", "player_incapacitated", "player_ledge_grab") for 2027-01 Anti-Bait Lure release.
+    void OnLureEngaged(double now) {
+        if (phase_ != WavePhase::AntiBaitHold || !lureActive_) return;
+        if (holdDeadline_ >= 0.0 && (now - holdDeadline_) < 0.35) return;
+        const int prevLure = lureSpawnedCount_;
+        const int curAlive = CountAliveNormalSi();
+        StartWaveOffGrid(now, 0, curAlive);
+        expectedWaveBudget_ = std::max(1, cfg_.siLimit - std::max(curAlive, prevLure));
+        waveQueueSpawnedCount_ = (cfg_.siLimit > 0) ? std::min(cfg_.siLimit, prevLure) : prevLure;
+        waveStartedFromDeadlineFallback_ = true;
+    }
+
+    // Called from IGameEventListener2 ("player_hurt"): damaging a tracked Lure probe releases Main Wave at once.
+    void OnPlayerHurt(int victimSlot, int attackerSlot, int dmgHealth, double now) {
+        if (dmgHealth <= 0 || victimSlot <= 0 || victimSlot >= kMaxClientSlots) return;
+        if (!lureActive_ || phase_ != WavePhase::AntiBaitHold) return;
+        if (!slots_[victimSlot].isLureProbe) return;
+        if (attackerSlot > 0 && attackerSlot < kMaxClientSlots &&
+            (slots_[attackerSlot].activeNormalSi || slots_[attackerSlot].isTank)) {
+            return;
+        }
+        OnLureEngaged(now);
     }
 
     // Called from IGameEventListener2 ("tank_spawn").
@@ -443,13 +483,18 @@ public:
         TrackedSlot& s = slots_[slot];
         if (userId == 0 || s.userId == 0 || s.userId == userId) {
             if (s.activeNormalSi || s.isTank) {
+                const bool wasLure = s.isLureProbe;
                 deathEventsReachClient_ = true;
                 s.wasNormalSiAtDeath = s.activeNormalSi && !s.isTank && !s.isGhost;
                 s.activeNormalSi = false;
                 s.isTank = false;
                 s.isGhost = false;
+                s.isLureProbe = false;
                 s.deathFromEvent = true;
                 s.lastDeathTime = now;
+                if (wasLure && lureActive_) {
+                    OnLureEngaged(now);
+                }
             }
         }
     }
@@ -531,10 +576,12 @@ public:
 
                 if (!o.connected || (o.team != 0 && o.team != 3) || (s.userId != 0 && o.userId != 0 && o.userId != s.userId)) {
                     // Normal SI vanished from slot!
+                    const bool wasLure = s.isLureProbe;
                     s.activeNormalSi = false;
                     s.wasNormalSiAtDeath = false;
                     s.seenResourceAlive = false;
                     s.seenResourceConnected = false;
+                    s.isLureProbe = false;
                     const bool diedRecently = (s.lastDeathTime > 0.0 && (now - s.lastDeathTime) <= 1.5);
                     // On Anne servers, Event_PlayerDeath waits 0.5s before Timer_KickBot, so
                     // DT_TerrorPlayerResource::m_bAlive flips 1->0 well before disconnect even when
@@ -544,8 +591,11 @@ public:
                     const bool canDistinguishDeath = hadLiveDeathEvent_ || !killFeedActive || everSawResourceAlive_;
                     if (phase_ != WavePhase::Idle && !diedRecently && !switchedToNonInfected && canDistinguishDeath) {
                         if (cfg_.siLimit <= 0 || static_cast<int>(pendingTeleportExpiries_.size()) < cfg_.siLimit) {
-                            pendingTeleportExpiries_.push_back(now + kTeleportTokenTtl);
+                            pendingTeleportExpiries_.push_back({ now, now + kTeleportTokenTtl });
                         }
+                    }
+                    if (wasLure && lureActive_ && !HasActiveLureProbe()) {
+                        OnLureEngaged(now);
                     }
                     // If a brand-new bot already occupies this exact slot in the same poll, handle below.
                 } else if (o.knownGhost && o.ghost) {
@@ -564,12 +614,17 @@ public:
                         ? (s.seenEntityAlive || (now - s.spawnTime) >= entityGrace)
                         : (s.seenResourceAlive || (now - s.spawnTime) >= freshGrace);
                     if (deathBelievable) {
+                        const bool wasLure = s.isLureProbe;
                         s.deathFromEvent = false;
                         s.wasNormalSiAtDeath = true;
                         s.activeNormalSi = false;
                         s.seenResourceAlive = false;
                         s.seenResourceConnected = false;
+                        s.isLureProbe = false;
                         s.lastDeathTime = now;
+                        if (wasLure && lureActive_) {
+                            OnLureEngaged(now);
+                        }
                     }
                 } else if (o.zombieClass == 8) {
                     s.wasNormalSiAtDeath = false;
@@ -623,6 +678,8 @@ public:
                         s.activeNormalSi = true;
                         s.isTank = false;
                         s.isGhost = false;
+                        s.isLureProbe = false;
+                        s.zombieClass = o.zombieClass;
                         s.wasNormalSiAtDeath = false;
                         s.deathFromEvent = false;
                         s.seenEntityAlive = o.entityConfirmedAlive;
@@ -630,7 +687,7 @@ public:
                         s.seenResourceConnected = true;
                         s.userId = o.userId;
                         s.spawnTime = now;
-                        HandleNormalSiSpawn(spawnT);
+                        HandleNormalSiSpawn(spawnT, i, o.zombieClass);
                     }
                 }
             }
@@ -665,6 +722,8 @@ public:
                         const bool misreadDeath = sameUser && o.userId != 0 && o.fakePlayer && s.wasNormalSiAtDeath;
                         s.activeNormalSi = true;
                         s.isGhost = false;
+                        s.isLureProbe = false;
+                        s.zombieClass = o.zombieClass;
                         s.wasNormalSiAtDeath = false;
                         s.deathFromEvent = false;
                         s.seenEntityAlive = o.entityConfirmedAlive;
@@ -672,7 +731,7 @@ public:
                         s.seenResourceConnected = o.connected;
                         s.userId = o.userId;
                         s.spawnTime = now;
-                        if (!misreadDeath) HandleNormalSiSpawn(now);
+                        if (!misreadDeath) HandleNormalSiSpawn(now, i, o.zombieClass);
                     }
                 }
             }
@@ -723,11 +782,14 @@ public:
         // Only arm synthetic Wave 1 when the real player_left_start_area GameEvent fired
         // (matching server's 0.1s Timer_SpawnFirstWave), NOT from a potentially pre-start
         // m_hasAnySurvivorLeftSafeArea poll on open-start Chapter 1 maps (e.g. c2m1_highway [缺人]).
+        // Mark the synthetic start doubtful so if round-settle delays the real Wave 1 full burst
+        // by >0.8s (e.g. c4m1 black-screen player_left_start_area), MoveWaveToFullBurst re-anchors it.
         if (phase_ == WavePhase::Idle && saferoomLeftFromEvent_ && saferoomLeftAt_ >= 0.0 &&
             (now - saferoomLeftAt_) >= 0.25) {
             StartWave(saferoomLeftAt_ + 0.1, false);
             if (waveIndex_ == 1 && waveSpawnedCount_ == 0 && CountAliveNormalSi() == 0) {
                 wave1SyntheticNoSpawn_ = true;
+                DoubtWaveStart(true);
             }
         }
 
@@ -783,7 +845,9 @@ public:
             // A kill right before our check tick may have missed the server's: then it is one second behind us.
             const double pastDeadline = now - deadline - (marginalTrigger_ ? 1.0 : 0.0);
             const bool blocked = SpawnsLookBlocked(now);
-            const bool eligible = !blocked && !IsAntiBaitEventBlocked(snap) && snap.aliveTanks == 0 && IsHoldFormation(now);
+            // Upstream anti_baiter.inc only suppresses Anti-Bait when a Tank is within kAntiBaitTankDist
+            // (1200u), already checked by IsAntiBaitEventBlocked(snap). A far-away Tank does NOT block hold.
+            const bool eligible = !blocked && !IsAntiBaitEventBlocked(snap) && IsHoldFormation(now);
             const double stalled = now - std::min(std::min(abLastProgressTime_, abLastMoveTime_), LastLastingProgress());
             deadlineHoldPlausible_ = eligible && stalled - (now - deadline) >= kAntiBaitWindow + kAntiBaitHoldConfirm - 0.15;
             if (cfg_.siLimit > 0 && curAlive >= cfg_.siLimit && !ShouldHoldWave(now)) {
@@ -876,9 +940,11 @@ public:
 private:
     struct TrackedSlot {
         int userId = 0;
+        int zombieClass = 0;
         bool activeNormalSi = false;
         bool isTank = false;
         bool isGhost = false;
+        bool isLureProbe = false;
         bool wasNormalSiAtDeath = false;
         bool seenResourceAlive = false;
         bool seenEntityAlive = false;
@@ -1031,9 +1097,17 @@ private:
     void PruneTeleports(double now) {
         size_t w = 0;
         for (size_t i = 0; i < pendingTeleportExpiries_.size(); ++i) {
-            if (pendingTeleportExpiries_[i] > now) pendingTeleportExpiries_[w++] = pendingTeleportExpiries_[i];
+            if (pendingTeleportExpiries_[i].expiry > now) pendingTeleportExpiries_[w++] = pendingTeleportExpiries_[i];
         }
         pendingTeleportExpiries_.resize(w);
+    }
+
+    int CountPendingTeleportsAt(double atTime) const {
+        int n = 0;
+        for (const auto& tp : pendingTeleportExpiries_) {
+            if (tp.queuedAt <= atTime + kKillTickSlack && tp.expiry > atTime) ++n;
+        }
+        return n;
     }
 
     void PruneUnresolvedSpawns(double now) {
@@ -1101,6 +1175,33 @@ private:
         return true;
     }
 
+    void ClearLureState() {
+        lureActive_ = false;
+        lureMaxCount_ = 0;
+        lureSpawnedCount_ = 0;
+        lureFirstSpawnTime_ = 0.0;
+        lureAliveBefore_ = 0;
+        for (int i = 0; i < kMaxClientSlots; ++i) slots_[i].isLureProbe = false;
+    }
+
+    bool HasActiveLureProbe() const {
+        for (int i = 1; i < kMaxClientSlots; ++i) {
+            if (slots_[i].activeNormalSi && slots_[i].isLureProbe) return true;
+        }
+        return false;
+    }
+
+    static bool IsLureClass(int zc) { return zc == 1 || zc == 3; } // Smoker(1) or Hunter(3) only
+
+    // Mirrors upstream wave_control.inc AntiBait_ComputeLureCount: ceil(siLimit / 4), keeping >= 1 slot for main wave.
+    int ComputeMaxLureCount(int aliveBefore) const {
+        if (cfg_.siLimit <= 1 || cfg_.isAllCharger) return 0;
+        const int slotsLeft = cfg_.siLimit - aliveBefore;
+        if (slotsLeft <= 1) return 0;
+        const int want = (cfg_.siLimit + 3) / 4;
+        return std::min(want, slotsLeft - 1);
+    }
+
     void EnterAntiBaitHold(double deadline, bool inferred) {
         phase_ = WavePhase::AntiBaitHold;
         holdDeadline_ = deadline;
@@ -1110,10 +1211,13 @@ private:
         antiBaitBurstFirstTime_ = 0.0;
         antiBaitBurstLastTime_ = 0.0;
         antiBaitBurstAliveBefore_ = CountAliveNormalSi();
+        ClearLureState();
     }
 
     // ---- Waves whose start had to be guessed because their SI did not come at once ----
     static int FullBurstSize(int budget) { return std::max(4, (budget * 4 + 4) / 5); }
+    // Scale burst span slightly for >11 SI servers under 2027-01 inf_max_spawns_per_frame = 1.
+    double FullBurstSpan() const { return std::max(kFullBurstSpan, 0.045 * static_cast<double>(cfg_.siLimit)); }
     bool CanTellTrickle(int aliveBefore) const { return cfg_.siLimit - aliveBefore >= 4; }
 
     void ClearStartDoubt() {
@@ -1146,7 +1250,7 @@ private:
     // (a hold we missed or ended too early); a trickle leaves the guess alone. True when the wave was moved.
     bool MoveWaveToFullBurst(double now, int aliveNow) {
         if (!startDoubtful_ || cfg_.siLimit < 4) return false;
-        if (lateBurstCount_ == 0 || (now - lateBurstFirst_) > kFullBurstSpan ||
+        if (lateBurstCount_ == 0 || (now - lateBurstFirst_) > FullBurstSpan() ||
             ((now - lateBurstLast_) > kStragglerGap && !LooksLikeRelease(lateBurstFirst_) && LooksLikeRelease(now))) {
             lateBurstCount_ = 1;
             lateBurstFirst_ = now;
@@ -1159,13 +1263,20 @@ private:
         const int budget = std::max(expectedWaveBudget_, cfg_.siLimit - lateBurstAliveBefore_);
         if (lateBurstCount_ < FullBurstSize(budget)) return false;
         const double first = lateBurstFirst_;
+        // In a lift / blocked-Nav zone, when <= 6 slots are open, all remaining SI can be distinct classes
+        // hitting the exact 3.0s inf_spawn_nav_band_timeout together (c1m1 lift, 1:44:27).
+        if (SpawnsLookBlocked(waveStartTime_) && (cfg_.siLimit - lateBurstAliveBefore_) <= 6 &&
+            std::fabs((first - kDefaultWaveSpawnLead) - (waveStartTime_ + kNavBandTimeout)) <= 0.30) {
+            return false;
+        }
         if (!doubtOffTick_ && !LooksLikeRelease(first)) return false;
         const int count = lateBurstCount_, before = lateBurstAliveBefore_;
         if (waveIndex_ > 0) --waveIndex_;
         if (IsEventPressureActive(first) || IsBetweenCheckTicks(first)) {
             StartWaveOffGrid(first - kDefaultWaveSpawnLead, count, before, now);
         } else {
-            StartWave(AnchorToServerCheckGrid(first, true), count, before, now);
+            const bool snapExisting = !(gridConfirmCount_ == 0 && (waveIndex_ == 0 || doubtOffTick_));
+            StartWave(AnchorToServerCheckGrid(first, snapExisting), count, before, now);
         }
         return true;
     }
@@ -1208,6 +1319,7 @@ private:
         holdInferred_ = false;
         marginalTrigger_ = false;
         holdDoubted_ = false;
+        ClearLureState();
         ClearAbsorbedBurst();
         idleBurstCount_ = 0;
         midBurstCount_ = 0;
@@ -1329,7 +1441,10 @@ private:
             if (residual > 4.5 && !CanTellTrickle(aliveBefore)) {
                 start = firstSpawnTime - kDefaultWaveSpawnLead; // genuine multi-second desync
             } else {
-                doubtful = (wholeTicks && !smallTimeout) || residual > 4.5;
+                // Allow any full burst > 0.80s late (unless smallTimeout) to re-anchor, even if
+                // off-grid (!wholeTicks) after an unconfirmed Wave 1 offset (v3 2:04:09 -1.8s).
+                doubtful = (!smallTimeout && (wholeTicks || gridConfirmCount_ == 0 || CanTellTrickle(aliveBefore))) ||
+                           residual > 4.5;
             }
         } else if (!spawnMayBeStraggler) {
             if (residual < -0.5) {
@@ -1357,7 +1472,7 @@ private:
         if (doubtful) DoubtWaveStart(true, firstSpawnTime, spawnedCount, aliveBefore, now);
     }
 
-    void HandleNormalSiSpawn(double now) {
+    void HandleNormalSiSpawn(double now, int slot = 0, int zc = 0) {
         PruneTeleports(now);
         const int aliveNow = CountAliveNormalSi();
 
@@ -1423,7 +1538,12 @@ private:
         }
 
         if (phase_ == WavePhase::KillPhase) {
-            wave1SyntheticNoSpawn_ = false;
+            if (wave1SyntheticNoSpawn_) {
+                wave1SyntheticNoSpawn_ = false;
+                if ((now - waveStartTime_) <= 0.80) {
+                    ClearStartDoubt();
+                }
+            }
             if (aliveNow > peakAliveInWave_) peakAliveInWave_ = aliveNow;
             // Self-heal if KillPhase was entered synthetically via the deadline fallback (0 spawns
             // arrived by deadline + 5.5s, e.g. missed Anti-Bait or earlier desync) and the real
@@ -1470,6 +1590,49 @@ private:
         if (phase_ == WavePhase::AntiBaitHold) {
             // Anti-Bait fast-teleport kicks and respawns single stuck SI while holding!
             if (ConsumeTeleportToken(now)) return;
+            // 2027-01 upstream (5fe91e237d): when Anti-Bait holds, Server immediately dispatches up to
+            // ceil(siLimit/4) Hunter/Smoker outer-ring lure probes while remaining in AntiBaitHold.
+            if (holdDeadline_ >= 0.0 && (now - holdDeadline_) <= 1.5 && IsLureClass(zc) &&
+                antiBaitBurstCount_ == 0) {
+                if (!lureActive_) {
+                    const int aliveBefore = std::max(0, aliveNow - 1);
+                    const int maxLure = ComputeMaxLureCount(aliveBefore);
+                    if (maxLure > 0) {
+                        lureActive_ = true;
+                        lureMaxCount_ = maxLure;
+                        lureSpawnedCount_ = 1;
+                        lureFirstSpawnTime_ = now;
+                        lureAliveBefore_ = aliveBefore;
+                        if (slot > 0 && slot < kMaxClientSlots) slots_[slot].isLureProbe = true;
+                        return;
+                    }
+                } else if (lureSpawnedCount_ < lureMaxCount_) {
+                    ++lureSpawnedCount_;
+                    if (slot > 0 && slot < kMaxClientSlots) slots_[slot].isLureProbe = true;
+                    return;
+                }
+            }
+            if (lureActive_) {
+                const int prevLure = lureSpawnedCount_;
+                const double firstLureT = lureFirstSpawnTime_;
+                const int beforeLure = lureAliveBefore_;
+                if (holdDeadline_ >= 0.0 && (now - holdDeadline_) <= 0.85) {
+                    // Normal deadline release whose initial SI happened to be Hunter/Smoker.
+                    ReleaseFromCountdown(holdDeadline_, (firstLureT > 0.0) ? firstLureT : now,
+                                         prevLure + 1, beforeLure, now, false);
+                } else {
+                    // Real 2027-01 Lure hold releasing its remaining Main Wave!
+                    const int before = std::max(0, aliveNow - 1);
+                    if (IsEventPressureActive(now) || IsBetweenCheckTicks(now)) {
+                        StartWaveOffGrid(now - kDefaultWaveSpawnLead, 1, before, now);
+                    } else {
+                        StartWave(AnchorToServerCheckGrid(now, true), 1, before, now);
+                    }
+                    expectedWaveBudget_ = std::max(1, cfg_.siLimit - std::max(before, prevLure));
+                    waveQueueSpawnedCount_ = (cfg_.siLimit > 0) ? std::min(cfg_.siLimit, prevLure + 1) : (prevLure + 1);
+                }
+                return;
+            }
             const bool releaseConfirmReady =
                 IsEventPressureActive(now) ||
                 (holdReleaseSince_ > 0.0 && (now - holdReleaseSince_) >= (kAntiBaitReleaseConfirm - 0.5));
@@ -1482,9 +1645,23 @@ private:
             const double remaining = deadline - now;
             if (remaining <= 2.0) {
                 // If Anti-Bait is armed and expected to hold at deadline, do NOT let a single
-                // fast-teleported or stray Boomer cancel the impending AntiBaitHold!
+                // fast-teleported / stray Boomer or 2027-01 Hunter/Smoker lure probe cancel the hold!
                 if (ShouldHoldWave(now)) {
                     if (ConsumeTeleportToken(now)) return;
+                    if (remaining <= 0.35 && IsLureClass(zc)) {
+                        const int aliveBefore = std::max(0, aliveNow - 1);
+                        const int maxLure = ComputeMaxLureCount(aliveBefore);
+                        if (maxLure > 0) {
+                            EnterAntiBaitHold(deadline, false);
+                            lureActive_ = true;
+                            lureMaxCount_ = maxLure;
+                            lureSpawnedCount_ = 1;
+                            lureFirstSpawnTime_ = now;
+                            lureAliveBefore_ = aliveBefore;
+                            if (slot > 0 && slot < kMaxClientSlots) slots_[slot].isLureProbe = true;
+                            return;
+                        }
+                    }
                     HandleAntiBaitReleaseCandidate(now, false);
                     return;
                 }
@@ -1709,6 +1886,21 @@ private:
         }
 
         if (phase_ == WavePhase::AntiBaitHold) {
+            if (lureActive_) {
+                // 2027-01 upstream (wave_decider.inc): Lure phase releases immediately (no 2.0s buffer)
+                // on fAntiBaitLureTimeout (8.0s), formation change (!teamHolding), or hold cleared.
+                const bool lureTimeout = (holdDeadline_ >= 0.0) &&
+                    ((tickTime - holdDeadline_) >= kAntiBaitLureTimeout - kTimeEps);
+                if (lureTimeout || !abTeamHolding_ || !ShouldHoldWave(tickTime)) {
+                    const int prevLure = lureSpawnedCount_;
+                    const int curAlive = CountAliveNormalSi();
+                    StartWave(tickTime, 0, curAlive);
+                    expectedWaveBudget_ = std::max(1, cfg_.siLimit - std::max(curAlive, prevLure));
+                    waveQueueSpawnedCount_ = (cfg_.siLimit > 0) ? std::min(cfg_.siLimit, prevLure) : prevLure;
+                    waveStartedFromDeadlineFallback_ = true;
+                }
+                return;
+            }
             if (!ShouldHoldWave(tickTime)) {
                 if (holdReleaseSince_ <= 0.0) {
                     holdReleaseSince_ = tickTime;
@@ -1756,7 +1948,12 @@ private:
     bool ShouldEarlyTrigger(const WorldSnapshot& snap, double tickTime) const {
         if (!waveBurstDone_) return false;
         const int thr = cfg_.LowSiThreshold();
-        if (thr <= 0 || CountAliveNormalSiAt(tickTime) > thr) return false;
+        // Mirrors upstream wave_decider.inc: gST.totalSI + TeleportQueue_Length() > threshold.
+        // Only count pending teleport tokens when player_death reaches the client so CS killfeed
+        // deaths can never masquerade as teleports and delay Countdown.
+        const int telePending = (deathEventsReachClient_ && !snap.killFeedActive)
+            ? CountPendingTeleportsAt(tickTime) : 0;
+        if (thr <= 0 || CountAliveNormalSiAt(tickTime) + telePending > thr) return false;
         if (!IsSurvivorsHealthy(snap)) return false;
         if (snap.aliveTanks > 0 || CountAliveTanks() > 0) return false;
         if (AreAtLeastHalfSurvivorsDownOrDead(snap)) return false;
@@ -2198,18 +2395,22 @@ private:
     }
 
     // Clustered, unharmed team with nothing suppressing Anti-Bait: the server *could* be holding the wave.
+    // Note: Tank proximity (<= 1200u) is enforced by IsAntiBaitEventBlocked -> abState_ == Paused; a far-away
+    // Tank (> 1200u) does NOT suppress Anti-Bait (v2 0:42:03).
     bool IsHoldFormation(double now) const {
         return cfg_.antiBaitEnabled && !IsEventPressureActive(now) && abState_ != AntiBaitState::Paused &&
-               CountAliveTanks() == 0 && abActiveCount_ >= 2 && abVulnerableCount_ == 0 && abTeamHolding_;
+               abActiveCount_ >= 2 && abVulnerableCount_ == 0 && abTeamHolding_;
     }
 
-    // The leader's flow grew during this wave, but the others joined it in the lift later. The server waits for the
-    // lower-median survivor, so its stall clock started somewhere in between: too late for a hold if the team has not
-    // been together for 14s (c1m1 lift). A leader who was already up there at the wave start does not count.
+    // The leader reached the lift earlier, while the followers caught up inside the lift later. The server waits
+    // for the lower-median survivor, so its stall clock started only when the team gathered in the lift (< 14s ago)
+    // even when HUD1 maxFlowPct had already peaked before the wave started (c1m1 lift, v4 1:47:58).
     bool FollowersMayTrail(double now) const {
-        return abFlowProgressAt_ >= 0.0 &&
-               (abTightSince_ < 0.0 || (abTightSince_ > abFlowProgressAt_ &&
-                                        (now - abTightSince_) < kAntiBaitWindow + kAntiBaitHoldConfirm - kTimeEps));
+        if (abTightSince_ < 0.0) return abFlowProgressAt_ >= 0.0;
+        const bool gatheredLate = (abTightSince_ > waveStartTime_ + 1.0) ||
+                                  (abFlowProgressAt_ >= 0.0 && abTightSince_ > abFlowProgressAt_);
+        return gatheredLate &&
+               (now - abTightSince_) < kAntiBaitWindow + kAntiBaitHoldConfirm - kTimeEps;
     }
 
     // The leader dashed 4% ahead and came back to the others: their median never got there, so the server's stall clock
@@ -2291,6 +2492,11 @@ private:
     double deadlineReachedAt_ = -1.0;
     double holdDeadline_ = -1.0;       // Deadline at which the current hold began
     bool holdInferred_ = false;        // Hold concluded from missing spawns instead of the Anti-Bait port
+    bool lureActive_ = false;          // 2027-01 Anti-Bait Hunter/Smoker perimeter lure probes active
+    int lureMaxCount_ = 0;
+    int lureSpawnedCount_ = 0;
+    double lureFirstSpawnTime_ = 0.0;
+    int lureAliveBefore_ = 0;
     bool marginalTrigger_ = false;     // Countdown began on a kill right before our check tick
     bool holdDoubted_ = false;         // Anti-Bait port said "hold" at the deadline, but SI had nowhere to spawn
     bool prevWaveBlocked_ = false;     // The previous wave got no SI out
@@ -2319,13 +2525,18 @@ private:
     bool hadLiveDeathEvent_ = false;
     bool deathEventsReachClient_ = false; // Not cleared by Reset(): a per-client server setting
 
+    struct PendingTeleport {
+        double queuedAt = 0.0;
+        double expiry = 0.0;
+    };
+
     struct PendingUnresolvedSpawn {
         int userId = 0;
         double spawnTime = 0.0;
         double expiry = 0.0;
     };
 
-    std::vector<double> pendingTeleportExpiries_;
+    std::vector<PendingTeleport> pendingTeleportExpiries_;
     std::vector<PendingUnresolvedSpawn> pendingUnresolvedSpawns_;
     TrackedSlot slots_[kMaxClientSlots]{};
     double biledUntil_[kMaxClientSlots]{};
